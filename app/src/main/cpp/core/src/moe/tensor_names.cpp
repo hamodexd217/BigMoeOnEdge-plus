@@ -1,8 +1,14 @@
 #include "tensor_names.h"
 
+#include <atomic>
+
 namespace bmoe::tensor_names {
 
 namespace {
+
+// Published once per model load and then only read. A replaced table is leaked on purpose (a few hundred bytes per
+// load): a reader on another thread may still hold the old pointer, and nothing frees under it.
+std::atomic<const std::vector<int> *> g_slot_map{nullptr};
 
 constexpr std::string_view k_block_prefix = "blk.";
 constexpr std::string_view k_weight_tail = ".weight";
@@ -64,13 +70,30 @@ std::string_view weight_suffix(const char * name, int & il_out) {
     return std::string_view(rest, len - k_weight_tail.size());
 }
 
+void set_slot_map(const std::vector<int> & stored_layer_of_slot) {
+    g_slot_map.store(new std::vector<int>(stored_layer_of_slot), std::memory_order_release);
+}
+
+void clear_slot_map() {
+    g_slot_map.store(nullptr, std::memory_order_release);
+}
+
+int stored_layer(int slot) {
+    const std::vector<int> * map = g_slot_map.load(std::memory_order_acquire);
+    return map && slot >= 0 && (size_t) slot < map->size() ? (*map)[(size_t) slot] : slot;
+}
+
 int node_layer(const char * name, std::string_view prefix) {
-    return starts_with(name, prefix) ? whole_layer(name + prefix.size()) : -1;
+    if (!starts_with(name, prefix)) return -1;
+    const int il = whole_layer(name + prefix.size());
+    return il < 0 ? il : stored_layer(il);
 }
 
 int any_node_layer(const char * name) {
     const char * dash = std::strrchr(name, '-');
-    return dash ? whole_layer(dash + 1) : -1;
+    if (!dash) return -1;
+    const int il = whole_layer(dash + 1);
+    return il < 0 ? il : stored_layer(il);
 }
 
 int weight_node(const char * name, int & il_out) {
@@ -79,7 +102,7 @@ int weight_node(const char * name, int & il_out) {
         if (!starts_with(name, n) || name[n.size()] != '-') continue;
         const int il = whole_layer(name + n.size() + 1);
         if (il < 0) continue;
-        il_out = il;
+        il_out = stored_layer(il);
         return v;
     }
     return -1;

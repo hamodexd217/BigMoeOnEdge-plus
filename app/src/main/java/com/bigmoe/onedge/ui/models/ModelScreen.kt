@@ -110,6 +110,8 @@ fun ModelScreen(
                 viewModel.showMessage(
                     tr("This picker location does not expose a direct filesystem path. Browse to Internal storage in the picker, select the .gguf there, or use Import & copy for cloud/provider files.")
                 )
+            } else if (path.endsWith(".gguf_file", ignoreCase = true)) {
+                viewModel.showMessage(tr("This file ends in .gguf_file (Unsloth Mainline_Support). Rename it to .gguf, or use Import GGUF file(s), which does that for you."))
             } else if (!path.endsWith(".gguf", ignoreCase = true)) {
                 viewModel.showMessage(tr("Choose a .gguf file (model, MTP draft, or mmproj). No file was copied."))
             } else {

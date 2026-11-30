@@ -31,8 +31,56 @@ data class GgufSummary(
     /** Number of tensor descriptors in this shard's GGUF header (tensor bytes are not read). */
     val tensorCount: Long = 0L,
     /** Optional total tensor count across all shards, when the file provides it. */
-    val splitTensorCount: Long? = null
+    val splitTensorCount: Long? = null,
+    /** `<arch>.block_count` (blocks stored in the file), or 0 when the header does not say. */
+    val blockCount: Int = 0,
+    /** Looped-layer structure (a range of layers that runs several times per token), or null for an ordinary model. */
+    val loop: LoopInfo? = null
 )
+
+/** How a looped model's GGUF stores its layers. */
+enum class LoopLayout {
+    /**
+     * Mainline llama.cpp (`inkling2_loop`): `block_count` is the number of PHYSICAL layers and the loop is
+     * `<arch>.loop.start` / `.end` / `.count` (+ `.gate_rank`, `.varying`).
+     */
+    PHYSICAL,
+
+    /**
+     * Earlier Unsloth layout (`general.architecture = inkling2`): one block per layer VISIT, so `block_count` already
+     * counts every pass; the loop is `<arch>.loop.core_start` / `.core_end` and `<arch>.num_loops`.
+     */
+    PER_VISIT
+}
+
+/**
+ * A run of layers `[start, end)` that is applied [passes] times per token with the same weights.
+ * Each pass re-routes its experts and keeps its own KV cache, so memory and per-token work follow the number of layer
+ * VISITS, not the number of stored layers.
+ */
+data class LoopInfo(
+    val start: Int,
+    val end: Int,
+    val passes: Int,
+    val gateRank: Int = 0,
+    val varying: Boolean = false,
+    val layout: LoopLayout = LoopLayout.PHYSICAL
+) {
+    /** Layers inside the loop. */
+    val coreLayers: Int get() = (end - start).coerceAtLeast(0)
+
+    /** Layer applications per token for a file that stores [blockCount] blocks. */
+    fun layerVisits(blockCount: Int): Int = when (layout) {
+        LoopLayout.PHYSICAL -> blockCount + (passes - 1).coerceAtLeast(0) * coreLayers
+        LoopLayout.PER_VISIT -> blockCount
+    }
+
+    /** Distinct layers (and so distinct weights) for a file that stores [blockCount] blocks. */
+    fun physicalLayers(blockCount: Int): Int = when (layout) {
+        LoopLayout.PHYSICAL -> blockCount
+        LoopLayout.PER_VISIT -> (blockCount - (passes - 1).coerceAtLeast(0) * coreLayers).coerceAtLeast(0)
+    }
+}
 
 /**
  * Reads the GGUF metadata block and lightweight tensor descriptors (never tensor weights) to find out
@@ -119,6 +167,8 @@ object GgufInspector {
         // Read only a small set of identity/shape fields. This does not load tensor data and helps catch
         // similarly named shards that came from different model exports.
         val identity = LinkedHashMap<String, String>()
+        // `<arch>.loop.*` and `<arch>.num_loops` values (integers or booleans), resolved against the architecture below.
+        val loopValues = LinkedHashMap<String, Long>()
         for (i in 0 until kvCount) {
             val key = readString(s, MAX_KEY_BYTES)
             val type = u32(s).toInt()
@@ -136,6 +186,8 @@ object GgufInspector {
                     experts[key] = value
                     identity[key] = value.toString()
                 }
+                isLoopKey(key) && type == T_BOOL -> loopValues[key] = s.readUnsignedByte().toLong()
+                isLoopKey(key) && isInteger(type) -> loopValues[key] = readInteger(s, type)
                 isIdentityIntegerKey(key) && type == T_BOOL -> identity[key] = s.readUnsignedByte().toString()
                 isIdentityIntegerKey(key) && isInteger(type) -> identity[key] = readInteger(s, type).toString()
                 else -> skipValue(s, type)
@@ -158,7 +210,46 @@ object GgufInspector {
             if (offset < 0L) throw IOException("invalid tensor data offset")
         }
         val count = (experts["$arch.expert_count"] ?: experts.values.maxOrNull() ?: 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-        return GgufSummary(arch, count, if (count >= 2) ModelKind.MOE else ModelKind.DENSE, splitNo, splitCount, identity.toMap(), tensorCount, splitTensorCount)
+        val blockCount = identity["$arch.block_count"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        return GgufSummary(
+            architecture = arch,
+            expertCount = count,
+            kind = if (count >= 2) ModelKind.MOE else ModelKind.DENSE,
+            splitNo = splitNo,
+            splitCount = splitCount,
+            identityMetadata = identity.toMap(),
+            tensorCount = tensorCount,
+            splitTensorCount = splitTensorCount,
+            blockCount = blockCount,
+            loop = loopFrom(arch, loopValues)
+        )
+    }
+
+    private fun isLoopKey(key: String): Boolean = key.contains(".loop.") || key.endsWith(".num_loops")
+
+    /**
+     * The loop declared by the header, in either layout (see [LoopLayout]); null when there is none or the numbers are
+     * not a usable range (start < end, at least one pass). Only keys under the file's own architecture count.
+     */
+    private fun loopFrom(arch: String, values: Map<String, Long>): LoopInfo? {
+        if (arch.isEmpty() || values.isEmpty()) return null
+        fun value(vararg names: String): Long? = names.firstNotNullOfOrNull { values["$arch.$it"] }
+        val gateRank = (value("loop.gate_rank") ?: 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        val varying = (value("loop.varying") ?: 0L) != 0L
+
+        var layout = LoopLayout.PHYSICAL
+        var start = value("loop.start")
+        var end = value("loop.end")
+        var passes = value("loop.count")
+        if (start == null || end == null || passes == null) {
+            layout = LoopLayout.PER_VISIT
+            start = value("loop.core_start")
+            end = value("loop.core_end")
+            passes = value("num_loops", "loop.num_loops")
+        }
+        if (start == null || end == null || passes == null) return null
+        if (start < 0L || end <= start || end > Int.MAX_VALUE.toLong() || passes < 1L || passes > 1024L) return null
+        return LoopInfo(start.toInt(), end.toInt(), passes.toInt(), gateRank, varying, layout)
     }
 
     private fun isInteger(type: Int) = type in intArrayOf(T_UINT8, T_INT8, T_UINT16, T_INT16, T_UINT32, T_INT32, T_UINT64, T_INT64)

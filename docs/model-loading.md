@@ -5,6 +5,8 @@ Historical note: the baseline assumptions below were first cross-checked against
 Baseline behavior and storage notes:
 * Models must be on a real filesystem path: the engine streams experts with `O_DIRECT`. In-app copies land in
   `filesDir/models` (f2fs/ext4). Files read from emulated external storage fall back to buffered I/O.
+* Files named `*.gguf_file` (Unsloth's `Mainline_Support` folder) are imported under a `.gguf` name by the copy-import
+  buttons; a no-copy path to one is refused with a message asking for a rename. See `docs/INKLING_2_MINI.md`.
 * Upstream picks the first shard of split models (`-00001-of-0000N.gguf`); siblings are found next to it.
   The model list here hides shards other than the first.
 * Upstream defaults: 4 I/O lanes, 4 compute threads, dense weights = anon, expert cache 2000 MiB fixed (auto is

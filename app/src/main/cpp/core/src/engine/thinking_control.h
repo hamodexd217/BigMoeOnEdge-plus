@@ -11,6 +11,9 @@
 
 #include "chat.h"
 
+#include <string>
+#include <vector>
+
 namespace bmoe::detail {
 
 // Turn a rendered turn into one that starts with the model's reasoning span already closed.
@@ -58,9 +61,21 @@ ThinkControl probe_think_control(const common_chat_templates * tmpls);
 // every caller that renders a turn, so a decision and a generation over the same conversation see
 // the same prompt. Returns true when the reasoning span was closed in the prompt, i.e. the output
 // starts mid-answer and there is no reasoning to parse out of it.
+//
+// `effort` is the reasoning effort the user chose (one of reasoning_effort_levels(), or empty for the template's own
+// default). It only does something for ThinkControl::Effort templates, and only while thinking is on; thinking off
+// always asks for the lowest. An unknown value is ignored rather than passed on, because such a template raises on a
+// name it does not know.
 bool build_turn_inputs(common_chat_templates_inputs & inputs,
                        std::vector<common_chat_msg> messages,
                        bool think,
-                       ThinkControl ctl);
+                       ThinkControl ctl,
+                       const std::string & effort = std::string());
+
+// The effort levels an Effort template accepts, lowest first, as the template spells them.
+const std::vector<std::string> & reasoning_effort_levels();
+
+// `level` lower-cased and trimmed when it is one of reasoning_effort_levels(), otherwise an empty string.
+std::string normalize_reasoning_effort(const std::string & level);
 
 } // namespace bmoe::detail

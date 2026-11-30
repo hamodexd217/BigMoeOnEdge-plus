@@ -275,6 +275,7 @@ class AgentController(
                     // decode speed, so it only happens when the user asked for it.
                     think = settings.thinkingEnabled && (engineRound == 0 || settings.thinkAfterTools),
                     images = if (engineRound == 0) request.images else emptyList(),
+                    reasoningEffort = settings.reasoningEffort,
                     sampling = SamplingOverride(
                         temperature = if (settings.spec != SpecSource.OFF) 0f else settings.temperature,
                         topP = settings.topP,

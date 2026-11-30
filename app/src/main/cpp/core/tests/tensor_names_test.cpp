@@ -13,6 +13,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 using namespace bmoe;
 namespace tn = bmoe::tensor_names;
@@ -110,6 +111,26 @@ int main() {
         check(tn::ffn_override_layer("blk\\.3\\.attn_q.*") == -1, "ffn_override_layer: not an FFN pattern");
         check(tn::ffn_override_layer("blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps") == -1,
               "ffn_override_layer: the all-layers form names no layer");
+    }
+
+    // ── looped models: graph nodes named after cache slots, weights after stored layers ──
+    {
+        // Inkling 2 Mini: 24 stored layers, layers 6..17 run three times. Slots 24..47 are the 2nd and 3rd pass.
+        std::vector<int> map(48);
+        for (int il = 0; il < 24; ++il) map[il] = il;
+        for (int il = 24; il < 48; ++il) map[il] = 6 + (il - 24) % 12;
+        tn::set_slot_map(map);
+        check(tn::node_layer("ffn_moe_topk-26", tn::k_topk_node) == 8, "slot map: topk node of slot 26 is stored layer 8");
+        check(tn::node_layer("ffn_moe_topk-47", tn::k_topk_node) == 17, "slot map: the last extra slot is stored layer 17");
+        check(tn::node_layer("ffn_moe_topk-5", tn::k_topk_node) == 5, "slot map: a first-pass slot is itself");
+        check(tn::any_node_layer("l_out-36") == 6, "slot map: any_node_layer maps the second extra pass");
+        int il = -1;
+        check(tn::weight_node("ffn_moe_weights_norm-30", il) == 2 && il == 12, "slot map: weight nodes map too");
+        check(tn::any_node_layer("inp_embd") == -1, "slot map: a node outside any layer stays -1");
+        check(tn::block_layer("blk.8.ffn_down_exps.weight") == 8, "slot map: tensor names are never remapped");
+        check(tn::stored_layer(48) == 48 && tn::stored_layer(-1) == -1, "slot map: out of range is the identity");
+        tn::clear_slot_map();
+        check(tn::node_layer("ffn_moe_topk-26", tn::k_topk_node) == 26, "slot map: cleared, indices are layers again");
     }
 
     if (failures) {

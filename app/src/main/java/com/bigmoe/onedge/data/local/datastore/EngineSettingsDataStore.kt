@@ -1,5 +1,6 @@
 package com.bigmoe.onedge.data.local.datastore
 
+import com.bigmoe.onedge.core.ReasoningEffort
 import android.content.Context
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -122,6 +123,8 @@ data class EngineSettings(
     val maxTokens: Int = -1,
     val thinkingEnabled: Boolean = false,
     val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
+    /** Reasoning effort for models whose template reads one (empty = the model's default); see ReasoningEffort. */
+    val reasoningEffort: String = ReasoningEffort.DEFAULT,
     val isWebSearchEnabled: Boolean = false,
     val webSearchMode: WebSearchMode = WebSearchMode.ALWAYS,
     /** Allow compact, structured native UI blocks when explicitly requested; off keeps ordinary replies lean. */
@@ -325,6 +328,7 @@ class EngineSettingsDataStore(private val context: Context) {
         val MAX_TOKENS = intPreferencesKey("max_tokens")
         val THINKING = booleanPreferencesKey("thinking_enabled_v2")
         val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
+        val REASONING_EFFORT = stringPreferencesKey("reasoning_effort")
         val WEB_SEARCH = booleanPreferencesKey("is_web_search_enabled")
         val WEB_SEARCH_MODE = stringPreferencesKey("web_search_mode")
         val INTERACTIVE_UI = booleanPreferencesKey("interactive_ui_enabled")
@@ -416,6 +420,7 @@ class EngineSettingsDataStore(private val context: Context) {
             maxTokens = p[Keys.MAX_TOKENS] ?: d.maxTokens,
             thinkingEnabled = p[Keys.THINKING] ?: d.thinkingEnabled,
             systemPrompt = p[Keys.SYSTEM_PROMPT] ?: d.systemPrompt,
+            reasoningEffort = ReasoningEffort.normalize(p[Keys.REASONING_EFFORT]),
             isWebSearchEnabled = p[Keys.WEB_SEARCH] ?: d.isWebSearchEnabled,
             webSearchMode = enumOrDefault(p[Keys.WEB_SEARCH_MODE], d.webSearchMode),
             interactiveUiEnabled = p[Keys.INTERACTIVE_UI] ?: d.interactiveUiEnabled,
@@ -539,6 +544,7 @@ class EngineSettingsDataStore(private val context: Context) {
     suspend fun updateMaxTokens(v: Int) = set(Keys.MAX_TOKENS, v)
     suspend fun updateThinkingEnabled(v: Boolean) = set(Keys.THINKING, v)
     suspend fun updateSystemPrompt(v: String) = set(Keys.SYSTEM_PROMPT, v)
+    suspend fun updateReasoningEffort(v: String) = set(Keys.REASONING_EFFORT, ReasoningEffort.normalize(v))
     suspend fun updateWebSearchEnabled(v: Boolean) = set(Keys.WEB_SEARCH, v)
     suspend fun updateWebSearchMode(v: WebSearchMode) = set(Keys.WEB_SEARCH_MODE, v.name)
     suspend fun updateInteractiveUiEnabled(v: Boolean) = set(Keys.INTERACTIVE_UI, v)

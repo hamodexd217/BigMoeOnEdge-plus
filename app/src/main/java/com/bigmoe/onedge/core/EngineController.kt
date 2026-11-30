@@ -97,18 +97,23 @@ class EngineController(
                 _state.value = EngineState.Failed(modelPath, msg)
                 return@withLock msg
             }
-            val kind = GgufInspector.inspect(file).kind
-            val wantsSeparateDraft = requested.spec == SpecSource.MTP && !draftPath.isNullOrBlank()
+            val summary = GgufInspector.inspect(file)
+            val kind = summary.kind
+            // Keep MTP off where it is known not to apply (Inkling 2 Mini ships a DSpark drafter, not an MTP head)
+            // instead of failing the whole load; the reason is surfaced as the load warning.
+            val mtpBlock = if (requested.spec == SpecSource.MTP) ModelFamilies.mtpIncompatibleReason(summary.architecture) else null
+            val req = if (mtpBlock != null) requested.copy(spec = SpecSource.OFF) else requested
+            val wantsSeparateDraft = req.spec == SpecSource.MTP && !draftPath.isNullOrBlank()
             // A separate MTP sidecar must not disable streaming for the target MoE model. Keep the
             // normal auto policy: MoE target experts stream from storage; the independent sidecar
             // uses mmap because its tensors belong to a different GGUF/offset map.
-            val config = applyAutoMode(requested, kind)
+            val config = applyAutoMode(req, kind)
             engineStateKey = null
             _state.value = EngineState.Loading(modelPath, System.currentTimeMillis())
             val csv = if (config.metricsCsv) csvPathProvider() else null
             var activeConfig = config
             var activeDraftPath: String? = if (wantsSeparateDraft) draftPath else null
-            var warning: String? = null
+            var warning: String? = mtpBlock
             var error = try {
                 backend.load(modelPath, activeConfig, csv, mmprojPath, activeDraftPath)
             } catch (e: UnsatisfiedLinkError) {
@@ -137,7 +142,7 @@ class EngineController(
                 }
             }
             if (error != null) {
-                error = ModelFamilies.explainLoadError(error)
+                error = ModelFamilies.explainLoadError(error, summary)
                 _state.value = EngineState.Failed(modelPath, error)
                 return@withLock error
             }
@@ -444,6 +449,7 @@ class EngineController(
             val stopped = AtomicBoolean(false)
             val worker = launch(ioDispatcher) {
                 try {
+                    backend.setReasoningEffort(ReasoningEffort.normalize(request.reasoningEffort))
                     backend.generateWithSampling(
                         system = request.system,
                         historyFlat = history,

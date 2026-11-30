@@ -1111,6 +1111,12 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_muse_glimmer(tmpl, params);
     }
 
+    // Inkling 1 and 2 - blocks of <|message_model|> + content token, closed by <|end_message|>
+    if (is_inkling_template(src)) {
+        LOG_DBG("Using specialized template: Inkling\n");
+        return common_chat_params_init_inkling(tmpl, params);
+    }
+
     // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
     // Detection: template has ">>>all" for content and ">>>" prefix for tool calls
     if (src.find(">>>all") != std::string::npos && src.find(">>>${recipient}") != std::string::npos) {

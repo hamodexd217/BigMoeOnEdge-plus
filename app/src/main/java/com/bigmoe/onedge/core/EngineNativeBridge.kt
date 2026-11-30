@@ -163,6 +163,9 @@ class EngineNativeBridge {
 
     external fun nativeStopGeneration()
 
+    /** The reasoning effort for the next turns ("none" ... "max"); empty keeps the model's default. No-op without a session. */
+    external fun nativeSetReasoningEffort(effort: String)
+
     /** Cancels any generation, waits for it to unwind, then releases the model. */
     external fun nativeFreeModel()
 }

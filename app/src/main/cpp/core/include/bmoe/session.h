@@ -89,6 +89,10 @@ enum class ThinkControl {
     Template,
     Prefill, // the template ignores it; the turn starts past the reasoning section instead
     None,    // the model reasons on every turn and cannot be asked not to
+    // The template ignores enable_thinking but reads a `reasoning_effort` variable (Inkling): thinking off is asked as the
+    // lowest effort, passed through chat_template_kwargs. That is a request for the least reasoning the model offers,
+    // which its model card says is not always none, so it is not promised to be silent.
+    Effort,
 };
 
 // Stable lowercase name ("template", "prefill", "none") for logs and the telemetry protocol.
@@ -256,6 +260,12 @@ public:
     // rather than leaving a Thinking toggle that silently does nothing. Always Template when chat
     // mode is off, where no template is rendered and the question does not arise.
     ThinkControl think_control() const;
+
+    // The reasoning effort for the following turns: "none", "minimal", "low", "medium", "high", "xhigh" or "max"; empty
+    // (or anything else) keeps the model's own default. Only models whose think_control() is Effort read it, and only
+    // while a request has think=true. Safe to call at any time, including during a generation (it applies to the next
+    // turn rendered).
+    void set_reasoning_effort(const std::string & level);
 
     // Set the expert-cache budget in MiB and evict down to it now. PRECONDITION: no generate() in
     // flight — call it between generations (e.g. from an app's memory-pressure callback). A no-op

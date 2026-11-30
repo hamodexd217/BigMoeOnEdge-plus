@@ -171,7 +171,7 @@ data class ModelInfo(
     val nCtx: Int,
     val nExpertUsed: Int,
     val loadSeconds: Double,
-    /** "template" | "prefill" | "none": whether the "thinking" switch can really turn reasoning off. */
+    /** "template" | "prefill" | "effort" | "none": whether the "thinking" switch can really turn reasoning off ("effort" = lowest reasoning effort, not guaranteed silent). */
     val thinkControl: String,
     /** Whether I/O–compute overlap is really active (needs patch 0002 compiled in and streaming on). */
     val overlapActive: Boolean,
@@ -258,7 +258,9 @@ data class GenerationRequest(
     /** Images for THIS turn only; needs a loaded vision projector. */
     val images: List<ImageData> = emptyList(),
     /** Sampling is cheap to change per request; null keeps the session's load-time sampler for internal jobs. */
-    val sampling: SamplingOverride? = null
+    val sampling: SamplingOverride? = null,
+    /** Reasoning effort for models that read one (see [ReasoningEffort]); empty = the model's default. */
+    val reasoningEffort: String = ReasoningEffort.DEFAULT
 )
 
 

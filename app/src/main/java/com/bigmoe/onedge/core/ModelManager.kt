@@ -142,6 +142,7 @@ class ModelManager(
                 "Android cannot read this file path: $typedPath. For a file under /storage/emulated/0, use Grant path access (Android 11+) and retry. If access is already enabled, verify the exact path and that the file is available locally."
             )
         }
+        if (f.name.endsWith(".gguf_file", true)) throw IOException("${f.name} ends in .gguf_file (Unsloth Mainline_Support naming). Rename it to .gguf, or use Import GGUF file(s), which does that for you.")
         if (!f.name.endsWith(".gguf", true)) throw IOException("Only .gguf files can be registered.")
         if (!hasGgufMagic(f)) throw IOException("The selected file does not have a valid GGUF magic header.")
         if (isLaterShard(f.name)) throw IOException("Choose the first split shard (-00001-of-000NN.gguf), not ${f.name}.")
@@ -362,7 +363,7 @@ class ModelManager(
         if (uris.isEmpty()) throw IOException("No files were selected.")
         val selected = uris.map { uri ->
             val (displayName, size) = queryNameAndSize(resolver, uri)
-            val name = sanitizeFileName(displayName ?: "model.gguf")
+            val name = normalizeGgufName(sanitizeFileName(displayName ?: "model.gguf"))
             if (!name.endsWith(".gguf", ignoreCase = true)) throw IOException("Only .gguf files are supported (picked: $name).")
             if (isLaterShard(name) && uris.size == 1) throw IOException("Do not select a later shard without the first shard (-00001-of-000NN.gguf); select every shard together.")
             Triple(uri, name, size)
@@ -465,7 +466,7 @@ class ModelManager(
             throw IOException("Choose a readable target text model before attaching an MTP draft.")
         }
         val (displayName, reportedSize) = queryNameAndSize(resolver, uri)
-        val originalName = sanitizeFileName(displayName ?: "draft.gguf")
+        val originalName = normalizeGgufName(sanitizeFileName(displayName ?: "draft.gguf"))
         if (!originalName.endsWith(".gguf", ignoreCase = true)) {
             throw IOException("Choose an MTP draft in .gguf format.")
         }
@@ -553,7 +554,7 @@ class ModelManager(
         val rows = withContext(io) {
             uris.map { uri ->
                 val (displayName, size) = queryNameAndSize(resolver, uri)
-                val name = sanitizeFileName(displayName ?: "model.gguf")
+                val name = normalizeGgufName(sanitizeFileName(displayName ?: "model.gguf"))
                 if (!name.endsWith(".gguf", ignoreCase = true)) throw IOException("Only .gguf files are supported (picked: $name).")
                 Triple(uri, name, size)
             }
@@ -1178,6 +1179,14 @@ class ModelManager(
             val m = SHARD.find(fileName) ?: return false
             return m.groupValues[1].toIntOrNull()?.let { it > 1 } ?: false
         }
+
+        /**
+         * Unsloth's `Mainline_Support` GGUFs are published with a `.gguf_file` extension (a hosting workaround for files
+         * that share a name with their root-folder twins). Only the bytes matter to the engine, so a copy-import stores
+         * them under the normal `.gguf` name.
+         */
+        fun normalizeGgufName(name: String): String =
+            if (name.endsWith(".gguf_file", ignoreCase = true)) name.dropLast("_file".length) else name
 
         fun sanitizeFileName(name: String): String {
             val base = name.substringAfterLast('/').substringAfterLast('\\')

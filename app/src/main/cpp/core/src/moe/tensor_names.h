@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace bmoe::tensor_names {
 
@@ -32,6 +33,18 @@ int block_layer(const char * name, const char ** rest = nullptr);
 std::string_view weight_suffix(const char * name, int & il_out);
 
 // ── graph nodes ─────────────────────────────────────────────────────────────────────
+
+// Looped models (Inkling 2 Mini) apply some layers several times per token. llama.cpp gives every pass its own cache
+// slot and names the graph nodes after the SLOT ("ffn_moe_topk-26"), while the weights keep the name of the layer stored
+// in the file ("blk.8.ffn_down_exps.weight"). Install which stored layer each slot is, and every node parser below
+// returns the stored layer, so a looped pass is routed, cached and streamed as the layer it really runs. With no map
+// installed (every ordinary model) a node's index is its layer, as before. The map is process-wide, set once per
+// model load before any graph runs; readers are lock-free.
+void set_slot_map(const std::vector<int> & stored_layer_of_slot);
+void clear_slot_map();
+
+// The stored layer behind graph-node index `slot`: `slot` itself without a map or past its end.
+int stored_layer(int slot);
 
 // The per-layer nodes the engine asks the graph for, as build_moe_ffn and the layer builders name
 // them: "<prefix><il>".

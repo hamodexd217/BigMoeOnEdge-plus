@@ -16,6 +16,7 @@
 #include "prefill_path.h"
 #include "../moe/router_hook.h"
 #include "../moe/decide_probe.h"
+#include "../moe/tensor_names.h"
 #include "../moe/expert_stream_source.h"
 #include "../moe/gate_gemv.h"
 #include "../moe/gguf_offsets.h"
@@ -45,6 +46,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -473,6 +475,12 @@ struct Session::Impl {
     // How a think=false request can be honoured on this model; probed once at open(). Template
     // (the fail-open default) means the flag alone does the job and generate() adds nothing.
     ThinkControl think_ctl = ThinkControl::Template;
+    std::mutex effort_mu;
+    std::string reasoning_effort; // normalized; empty = the template's default
+    std::string effort_now() {
+        std::lock_guard<std::mutex> lk(effort_mu);
+        return reasoning_effort;
+    }
     bool backend_inited = false;
     // What release_file_mappings left behind on purpose; released only after `model` is gone
     // (its teardown still unmaps/closes what it believes is its mapping; see mapping_release.h).
@@ -593,6 +601,11 @@ int Session::n_expert_used() const {
 }
 ThinkControl Session::think_control() const {
     return impl_->think_ctl;
+}
+void Session::set_reasoning_effort(const std::string & level) {
+    const std::string v = detail::normalize_reasoning_effort(level);
+    std::lock_guard<std::mutex> lk(impl_->effort_mu);
+    impl_->reasoning_effort = v;
 }
 void Session::set_cache_budget_mb(int mib) {
     impl_->source.set_cache_budget((size_t) std::max(0, mib) * 1024ull * 1024ull);
@@ -932,7 +945,23 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
 
     im.vocab = llama_model_get_vocab(model);
     im.n_vocab = llama_vocab_n_tokens(im.vocab);
-    im.n_layer = llama_model_n_layer(model);
+    // A looped model (Inkling 2 Mini) has more cache slots than stored layers: later passes through a run of layers
+    // reuse the stored weights, and the graph names their nodes after the slot. Everything the engine plans, routes
+    // and streams is per STORED layer, so teach the name parser which stored layer each slot is and count layers as
+    // the file does. An ordinary model installs nothing and n_layer is what it always was.
+    {
+        const int n_slot = llama_model_n_layer(model);
+        const int n_phys = llama_model_n_layer_phys(model);
+        if (n_phys > 0 && n_phys < n_slot) {
+            std::vector<int> stored((size_t) n_slot);
+            for (int il = 0; il < n_slot; ++il) stored[(size_t) il] = llama_model_layer_phys(model, il);
+            bmoe::tensor_names::set_slot_map(stored);
+            im.n_layer = n_phys;
+        } else {
+            bmoe::tensor_names::clear_slot_map();
+            im.n_layer = n_slot;
+        }
+    }
     // Excluded from n_layer by llama.cpp, so ask for it separately. Zero on every model without a
     // trained MTP head — which is most ggufs, including quants of MTP-capable models that were
     // converted without the nextn tensors.
@@ -1670,7 +1699,8 @@ RunResult Session::generate(const GenerateRequest & req,
             // through the parser, and the parser is what finds the tool calls. Such a model then reasons
             // despite think=false; the reasoning is still split out of the answer.
             prefilled_answer = detail::build_turn_inputs(inputs, std::move(msgs), req.think,
-                                                         have_tools ? ThinkControl::Template : im.think_ctl);
+                                                         have_tools && im.think_ctl != ThinkControl::Effort ? ThinkControl::Template : im.think_ctl,
+                                                         im.effort_now());
             if (have_tools) inputs.tools = common_chat_tools_parse_oaicompat(common_json::parse(req.chat_tools_json));
             if (!req.chat_tool_choice.empty())
                 inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(req.chat_tool_choice);
@@ -1724,7 +1754,7 @@ RunResult Session::generate(const GenerateRequest & req,
             // prefilled turn resumes after are rendered by llama.cpp's own handler for this
             // template, so no marker for any family is spelled out here. See thinking_control.h.
             common_chat_templates_inputs inputs;
-            prefilled_answer = detail::build_turn_inputs(inputs, im.chat_history, req.think, im.think_ctl);
+            prefilled_answer = detail::build_turn_inputs(inputs, im.chat_history, req.think, im.think_ctl, im.effort_now());
 
             common_chat_params cp = common_chat_templates_apply(im.chat_tmpls.get(), inputs);
             prompt = cp.prompt;

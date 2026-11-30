@@ -60,6 +60,8 @@ data class ChatUiState(
     val engineState: EngineState = EngineState.Unloaded,
     /** False when the loaded model always reasons (no way to turn thinking off). */
     val thinkingSwitchable: Boolean = true,
+    /** True when the loaded model's template reads a reasoning effort, so the chat bar offers the effort levels. */
+    val effortSupported: Boolean = false,
     /**
      * The app has ONE generation slot shared by every chat, so this is true while ANY turn runs, even one in a
      * chat that is not open. It locks the composer. Use [isGeneratingHere] to decide whether THIS chat shows a
@@ -202,7 +204,8 @@ class ChatViewModel(
         engineController.state
             .onEach { s ->
                 val locked = (s as? EngineState.Ready)?.info?.thinkControl == "none"
-                _uiState.update { it.copy(engineState = s, thinkingSwitchable = !locked) }
+                val effort = (s as? EngineState.Ready)?.info?.thinkControl == "effort"
+                _uiState.update { it.copy(engineState = s, thinkingSwitchable = !locked, effortSupported = effort) }
                 if (s is EngineState.Ready) pumpQueuedInputs()
             }
             .launchIn(viewModelScope)
@@ -917,6 +920,11 @@ class ChatViewModel(
         if (!_uiState.value.thinkingSwitchable) return
         val enabled = !_uiState.value.settings.thinkingEnabled
         viewModelScope.launch { settingsDataStore.updateThinkingEnabled(enabled) }
+    }
+
+    /** The effort chooser in the input bar; feeds GenerationRequest.reasoningEffort of the next message. */
+    fun setReasoningEffort(level: String) {
+        viewModelScope.launch { settingsDataStore.updateReasoningEffort(level) }
     }
 
     fun selectArtifact(artifact: ArtifactModel?) {

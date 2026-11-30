@@ -20,9 +20,11 @@
 
 BigMoeOnEdge+ runs local `.gguf` models on Android. It handles dense and Mixture-of-Experts (MoE) models, keeps conversations on the device, streams answers with their reasoning, and can search the web, use tools, read images through compatible `mmproj` files, edit files, and serve the loaded model over an optional local API.
 
-**Version 0.7.0** (`versionCode` 20). The native engine is upstream BigMoeOnEdge 0.39.0's streaming and I/O stack with this app's own session layer on top, built against a vendored llama.cpp. This repository is the source; build it to get an APK (see [Build from source](#build-from-source)). **0.7.0 was assembled without a build environment**: it compiles and its host tests pass, but it has not been run on a device ([merge report](docs/UPSTREAM_0.39_MERGE.md)).
+**Version 0.7.1** (`versionCode` 21). The native engine is upstream BigMoeOnEdge 0.39.0's streaming and I/O stack with this app's own session layer on top, built against a vendored llama.cpp. This repository is the source; build it to get an APK (see [Build from source](#build-from-source)). **0.7.0 was assembled without a build environment**: it compiles and its host tests pass, but it has not been run on a device ([merge report](docs/UPSTREAM_0.39_MERGE.md)).
 
-## What's new in 0.7.0
+## What's new in 0.7.1 and 0.7.0
+
+**0.7.1** adds Thinking Machines Inkling 2 Mini (looped MoE, image input; see [docs/INKLING_2_MINI.md](docs/INKLING_2_MINI.md)) and a reasoning-effort control in the chat bar for models that offer one. The rest of this section describes 0.7.0.
 
 The full list is in the [changelog](CHANGELOG.md) and the [release notes](docs/RELEASE_NOTES_0.7.0.md). In short:
 

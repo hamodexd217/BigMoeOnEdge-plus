@@ -1,6 +1,31 @@
 # Source and build status
 
-Date: 2026-11-02
+Date: 2026-11-24
+
+## Current source snapshot: 0.7.1 (`versionCode` 21): the 0.7.0 engine plus Inkling 2 Mini support and reasoning effort
+
+The 0.7.0 engine (upstream BigMoeOnEdge 0.39.0 streaming/I/O stack) is kept. Inkling 2 Mini support was ported into the
+vendored llama.cpp and the app (`patches/0007-inkling2-looped-moe-and-vision.patch`, `docs/INKLING_2_MINI.md`). **It has
+been compile-checked on a host only: not built with the NDK, not loaded, not run.**
+
+| Check | Result |
+|---|---|
+| Every changed/new llama.cpp, mtmd and engine source (`g++ -std=c++17 -fsyntax-only`, vendored headers) | 0 errors |
+| Patched Jinja engine on Inkling's real template (tools, tool call round trip, image, effort none/high) | renders as expected; the original engine fails on `sort_keys` |
+| `core/tests/tensor_names_test.cpp` (slot-to-stored-layer map, 9 new checks) | passes on the host |
+| `bash scripts/verify-requested-features.sh` | 25 passed, 2 failed; the same 2 fail on the unmodified ZIP (stale "Custom settings" / "Glass" patterns) |
+| Planner arithmetic for the looped-model tests | mirrored in a script; matches the test expectations |
+| Kotlin edits | bracket-balance check only |
+| First device run (reported by the user): model loaded, abort in the first decode; cause found in source and fixed (unexpanded logits) | the fix itself is not re-tested on a device |
+| Device reports (from the app's owner): both Inkling 2 Mini GGUF layouts load and generate text after the two fixes | not independently checked; vision, tools, effort levels untested |
+| Reasoning effort control (chat bar, `effort` think-control mode, JNI/session/settings plumbing) | native files syntax-checked, new Kotlin tests not run |
+| **DSpark speculation** | **not implemented**: needs a newer context layer (paired contexts, device state rows) than the vendored llama.cpp has; measured against upstream `9f57b445`, see docs/INKLING_2_MINI.md 1d |
+| **Kotlin compile, JUnit tests, Gradle build** | **not run** (no Kotlin compiler or Gradle available) |
+
+The pre-existing 0.6.5 checks below are kept for history.
+
+---
+
 
 ## Current source snapshot: 0.6.5 (`versionCode` 19)
 

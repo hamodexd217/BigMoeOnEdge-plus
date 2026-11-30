@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -56,6 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import com.bigmoe.onedge.attachments.PendingAttachment
+import com.bigmoe.onedge.core.ReasoningEffort
 import com.bigmoe.onedge.data.local.entity.AttachmentKind
 import com.bigmoe.onedge.ui.theme.AppTheme
 import com.bigmoe.onedge.ui.theme.appSurfaceModifier
@@ -76,6 +78,9 @@ fun ChatInputBar(
     thinkingSwitchable: Boolean,
     onToggleThinking: () -> Unit,
     visionActive: Boolean,
+    effortSupported: Boolean = false,
+    reasoningEffort: String = ReasoningEffort.DEFAULT,
+    onSelectReasoningEffort: (String) -> Unit = {},
     pendingAttachments: List<PendingAttachment>,
     onAddAttachment: (android.net.Uri, AttachmentKind) -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -97,6 +102,7 @@ fun ChatInputBar(
 ) {
     var attachMenu by remember { mutableStateOf(false) }
     var toolsMenu by remember { mutableStateOf(false) }
+    var effortMenu by remember { mutableStateOf(false) }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -249,6 +255,38 @@ fun ChatInputBar(
                         enabled = thinkingSwitchable,
                         onClick = onToggleThinking
                     )
+                    if (effortSupported) {
+                        Box {
+                            ToggleIcon(
+                                icon = Icons.Default.Tune,
+                                on = isThinkingEnabled && reasoningEffort != ReasoningEffort.DEFAULT,
+                                description = tr("Reasoning effort: {0}", effortLabel(ReasoningEffort.normalize(reasoningEffort))),
+                                enabled = isThinkingEnabled,
+                                onClick = { effortMenu = true }
+                            )
+                            DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
+                                Text(
+                                    tr("Reasoning effort"),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                ReasoningEffort.LEVELS.forEach { level ->
+                                    DropdownMenuItem(
+                                        text = { Text((if (level == ReasoningEffort.normalize(reasoningEffort)) "\u2713 " else "    ") + effortLabel(level)) },
+                                        onClick = {
+                                            onSelectReasoningEffort(level)
+                                            effortMenu = false
+                                        }
+                                    )
+                                }
+                                Text(
+                                    tr("Higher levels think longer and answer more carefully. Turn Thinking off to ask for the least reasoning."),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
                     Box {
                         ToggleIcon(
                             icon = Icons.Default.Build,
@@ -361,6 +399,15 @@ private fun AttachmentChip(item: PendingAttachment, onRemove: () -> Unit) {
             }
         }
     }
+}
+
+/** The label of an effort level; anything unknown shows as the default, High. */
+private fun effortLabel(level: String): String = when (level) {
+    "low" -> tr("Low")
+    "medium" -> tr("Medium")
+    "xhigh" -> tr("Extra high")
+    "max" -> tr("Max")
+    else -> tr("High")
 }
 
 @Composable

@@ -594,6 +594,22 @@ Java_com_bigmoe_onedge_core_EngineNativeBridge_nativeModelInfo(JNIEnv * env, job
 // Generation
 // ---------------------------------------------------------------------------------------------
 
+// The reasoning effort for the following turns (see Session::set_reasoning_effort). Empty or unknown = model default.
+JNIEXPORT void JNICALL
+Java_com_bigmoe_onedge_core_EngineNativeBridge_nativeSetReasoningEffort(JNIEnv * env, jobject, jstring j_effort) {
+    std::shared_ptr<bmoe::Session> s = current_session();
+    if (!s) return;
+    std::string effort;
+    if (j_effort != nullptr) {
+        const char * chars = env->GetStringUTFChars(j_effort, nullptr);
+        if (chars != nullptr) {
+            effort = chars;
+            env->ReleaseStringUTFChars(j_effort, chars);
+        }
+    }
+    s->set_reasoning_effort(effort);
+}
+
 JNIEXPORT void JNICALL
 Java_com_bigmoe_onedge_core_EngineNativeBridge_nativeStopGeneration(JNIEnv *, jobject) {
     std::shared_ptr<bmoe::Session> s = current_session();

@@ -48,6 +48,8 @@ class FakeEngineBackend(
     val loadAttempts = ArrayList<Pair<LoadConfig, String?>>()
     var lastDraftPath: String? = null
     var freed = false
+    /** Every reasoning effort the controller handed to the engine, in order. */
+    val efforts = ArrayList<String>()
 
     private val stopLatch = CountDownLatch(1)
     @Volatile var stopCalls = 0
@@ -55,6 +57,10 @@ class FakeEngineBackend(
 
     var lastCsvPath: String? = null
     var lastConfig: LoadConfig? = null
+    override fun setReasoningEffort(effort: String) {
+        efforts.add(effort)
+    }
+
     override fun capabilities() = EngineCaps(overlapHook = true, multimodal = true, npuPrefill = false)
 
     override fun load(modelPath: String, config: LoadConfig, csvPath: String?, mmprojPath: String?, draftPath: String?): String? {

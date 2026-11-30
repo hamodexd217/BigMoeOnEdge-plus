@@ -39,11 +39,62 @@ data class ModelFacts(
     val kind: ModelKind,
     val expertCount: Int,
     /** Experts the model uses per token by default; 0 when the header does not say. */
-    val expertUsed: Int
+    val expertUsed: Int,
+    /** Looped-layer structure from the GGUF header; null for an ordinary model. */
+    val loop: LoopInfo? = null,
+    /** Blocks stored in the file (`<arch>.block_count`); with [loop] it gives the number of layer visits. 0 = unknown. */
+    val blockCount: Int = 0,
+    /** Real attention-cache geometry when it is known (see [ModelFamilies.kvLayoutFor]); null = size-based estimate. */
+    val kvLayout: KvLayout? = null,
+    /** Per-token work including every loop pass, relative to one pass; 0.0 = derive it from the layer-visit ratio. */
+    val loopWorkFactor: Double = 0.0
 ) {
     val sizeMb: Long get() = sizeBytes / (1024L * 1024L)
     val sizeGb: Double get() = sizeBytes / (1024.0 * 1024.0 * 1024.0)
     val isMoe: Boolean get() = kind == ModelKind.MOE
+
+    /** True when some layers run more than once per token (needs [loop] and a known block count). */
+    val isLooped: Boolean
+        get() {
+            val l = loop ?: return false
+            return blockCount > 0 && l.passes > 1 && l.coreLayers > 0 && l.physicalLayers(blockCount) > 0
+        }
+
+    /** Layer applications per token divided by distinct layers: 1.0 for an ordinary model. */
+    val loopVisitRatio: Double
+        get() {
+            val l = loop
+            if (l == null || !isLooped) return 1.0
+            return l.layerVisits(blockCount).toDouble() / l.physicalLayers(blockCount)
+        }
+
+    /** Multiplier on per-token work (weight reads) caused by looping: 1.0 for an ordinary model. */
+    val workFactor: Double get() = if (!isLooped) 1.0 else if (loopWorkFactor > 1.0) loopWorkFactor else loopVisitRatio
+}
+
+/**
+ * Attention-cache geometry of a model whose layers are visited more than once: every visit keeps its own K/V.
+ * Global visits cache the whole context; sliding-window visits only the window (plus a batch margin).
+ */
+data class KvLayout(
+    val globalVisits: Int,
+    val localVisits: Int,
+    val kvHeads: Int,
+    val headDim: Int,
+    val windowTokens: Int
+) {
+    /** MB of K+V for [contextTokens] tokens with a 16-bit cache: an upper bound, a q8_0 cache (the app default) is about half. */
+    fun mb(contextTokens: Int, bytesPerElement: Int = 2): Double {
+        val perTokenSlot = 2.0 * kvHeads * headDim * bytesPerElement
+        val localTokens = min(contextTokens, windowTokens + WINDOW_MARGIN_TOKENS)
+        val slots = globalVisits.toDouble() * contextTokens + localVisits.toDouble() * localTokens
+        return slots * perTokenSlot / (1024.0 * 1024.0)
+    }
+
+    companion object {
+        /** Extra tokens a sliding-window cache holds beyond its window (one micro-batch). */
+        const val WINDOW_MARGIN_TOKENS = 512
+    }
 }
 
 /**
@@ -132,7 +183,7 @@ object AutoTuner {
 
     /** Rough resident memory for a load with [v]: weights that stay in RAM + expert cache + KV + compute buffers. */
     fun footprintMb(m: ModelFacts, v: TunedValues): Long {
-        val kv = (v.contextLength * kvMbPerToken(m)).toLong()
+        val kv = kvMb(m, v.contextLength).toLong()
         val weights = if (m.isMoe) (m.sizeMb * DENSE_PART_OF_MOE).toLong() + min(v.cacheMb.toLong().coerceAtLeast(0L), m.sizeMb) else m.sizeMb
         return weights + kv + computeReserveMb(m)
     }
@@ -181,6 +232,16 @@ object AutoTuner {
 
     private fun kvMbPerToken(m: ModelFacts): Double = (if (m.isMoe) 0.04 else 0.12) * max(m.sizeGb, 0.5)
 
+    /**
+     * MB of attention cache for [ctx] tokens. A looped model keeps one cache per layer VISIT: with the real geometry
+     * known it is computed exactly, otherwise the size-based estimate is scaled by the visit ratio. An ordinary model
+     * keeps the original linear formula unchanged.
+     */
+    private fun kvMb(m: ModelFacts, ctx: Int): Double {
+        m.kvLayout?.let { return it.mb(ctx) }
+        return ctx * kvMbPerToken(m) * m.loopVisitRatio
+    }
+
     private fun contextFor(tier: AutoTier, d: DeviceProfile, m: ModelFacts, reserveMb: Long): Int {
         val wanted = when (tier) {
             AutoTier.FASTEST -> 2048
@@ -188,7 +249,7 @@ object AutoTuner {
             AutoTier.ACCURATE -> 16384
         }
         val room = usableMb(d) - reserveMb - computeReserveMb(m)
-        val fit = CTX_CHOICES.filter { it <= wanted && it * kvMbPerToken(m) <= room }
+        val fit = CTX_CHOICES.filter { it <= wanted && kvMb(m, it) <= room }
         return fit.maxOrNull() ?: CTX_CHOICES.first()
     }
 
@@ -221,8 +282,8 @@ object AutoTuner {
         val expertMb = max(0L, m.sizeMb - denseMb)
         // Context first (it decides how much RAM is left for the expert cache).
         val ctx = contextFor(tier, d, m, reserveMb = denseMb)
-        val kvMb = (ctx * kvMbPerToken(m)).toLong()
-        val cacheBudget = usableMb(d) - denseMb - computeReserveMb(m) - kvMb
+        val kvCacheMb = kvMb(m, ctx).toLong()
+        val cacheBudget = usableMb(d) - denseMb - computeReserveMb(m) - kvCacheMb
         val cache = pickCache(cacheBudget, expertMb)
         val base = TunedValues(
             contextLength = ctx,
@@ -246,6 +307,12 @@ object AutoTuner {
             draftMax = 3,
             npuPrefill = npu
         )
+        // Looped model (same weights applied on several passes): every pass re-routes its experts, and the look-ahead,
+        // top-k cut and cold-expert drop were only ever validated on ordinary models. Their layer mapping across passes
+        // and the way a 3x-repeated approximation compounds are unverified, so every tier keeps the lossless settings
+        // and differs only in context, cache and threads.
+        if (m.isLooped) return base
+
         return when (tier) {
             // Only combinations that have run on a real device. Expert substitution and two-wave reads are NOT used:
             // the first Fastest save used them (plus a bigger prefetch and a harder top-k cut) and it was the only
@@ -324,7 +391,8 @@ object AutoTuner {
             AutoTier.BALANCED -> 1.0
             AutoTier.ACCURATE -> 0.92
         }
-        return ((raw * factor).coerceIn(0.1, 200.0) * 10).roundToInt() / 10.0
+        // Looped layers do their work once per pass; the estimate assumes no expert reuse between passes (upper bound).
+        return ((raw * factor / m.workFactor).coerceIn(0.1, 200.0) * 10).roundToInt() / 10.0
     }
 
     /** Rough wall-clock time to measure [saves] saves of this model, in seconds (load + 64 generated tokens each). */
@@ -338,6 +406,9 @@ object AutoTuner {
     fun describe(v: TunedValues, m: ModelFacts): List<String> {
         val out = ArrayList<String>()
         out += "Context ${v.contextLength} tokens, ${v.threadCount} CPU threads"
+        m.loop?.takeIf { m.isLooped }?.let {
+            out += "Looped model: layers ${it.start}-${it.end - 1} run ${it.passes} times per token, so MoE look-ahead and expert skipping stay off"
+        }
         if (m.isMoe) {
             out += "Expert cache ${v.cacheMb} MB of RAM"
             when {

@@ -599,6 +599,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    // Layers whose weights are stored in the file. Differs from llama_model_n_layer() for a looped model (Inkling 2 Mini),
+    // whose later passes through a run of layers are extra cache slots that reuse the same weights.
+    LLAMA_API int32_t llama_model_n_layer_phys(const struct llama_model * model);
+    // The stored layer whose weights cache slot `il` (0 <= il < llama_model_n_layer()) uses; il itself for an ordinary model.
+    LLAMA_API int32_t llama_model_layer_phys  (const struct llama_model * model, int32_t il);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);

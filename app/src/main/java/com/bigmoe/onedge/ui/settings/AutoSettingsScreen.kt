@@ -226,6 +226,17 @@ fun AutoSettingsScreen(
                     ) { viewModel.selectModel(it) }
                     if (facts != null) {
                         Hint("${kindText(facts.kind)}  ·  ${gb(facts.sizeMb)}")
+                        facts.loop?.takeIf { facts.isLooped }?.let { loop ->
+                            Hint(
+                                tr(
+                                    "Looped model: layers {0} to {1} run {2} times for every token, so each token costs about {3}x the work of an ordinary model this size. Memory and speed estimates include this, and expert look-ahead and expert skipping stay off.",
+                                    loop.start,
+                                    loop.end - 1,
+                                    loop.passes,
+                                    String.format(Locale.US, "%.1f", facts.workFactor)
+                                )
+                            )
+                        }
                     }
                 }
                 Text(tr("Optimization goal"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)

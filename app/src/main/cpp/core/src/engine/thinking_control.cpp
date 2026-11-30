@@ -1,5 +1,7 @@
 #include "thinking_control.h"
 
+#include <cctype>
+
 #include <cstdio>
 #include <exception>
 #include <string>
@@ -16,6 +18,8 @@ const char * think_control_name(ThinkControl c) {
         return "prefill";
     case ThinkControl::None:
         return "none";
+    case ThinkControl::Effort:
+        return "effort";
     }
     return "template";
 }
@@ -33,7 +37,8 @@ const char * const kEmptyReasoning = "\n\n";
 // Render a one-turn conversation the way generate() renders a real one — same jinja path, same
 // reasoning format — so what the probe observes is what generation will produce. The message text
 // is irrelevant: templates branch on the flag, never on the words.
-common_chat_params apply_probe(const common_chat_templates * tmpls, bool enable_thinking, bool prefill) {
+common_chat_params apply_probe(const common_chat_templates * tmpls, bool enable_thinking, bool prefill,
+                               const char * reasoning_effort_json = nullptr) {
     common_chat_msg user;
     user.role = "user";
     user.content = "hi";
@@ -44,6 +49,7 @@ common_chat_params apply_probe(const common_chat_templates * tmpls, bool enable_
     inputs.use_jinja = true;
     inputs.enable_thinking = enable_thinking;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    if (reasoning_effort_json != nullptr) inputs.chat_template_kwargs["reasoning_effort"] = reasoning_effort_json;
     if (prefill) add_no_think_prefill(inputs);
 
     return common_chat_templates_apply(const_cast<common_chat_templates *>(tmpls), inputs);
@@ -68,6 +74,16 @@ ThinkControl probe_think_control(const common_chat_templates * tmpls) {
         const std::string & off = off_p.prompt;
         const std::string on = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false).prompt;
         if (on != off) return ThinkControl::Template;
+
+        // A template that ignores enable_thinking may still read a reasoning_effort variable (Inkling's effort levels).
+        // Measured, not assumed: the same turn at two efforts must render differently. A template that rejects the
+        // value, or has no such variable, falls through to the checks below exactly as before.
+        try {
+            const std::string low = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false, "\"none\"").prompt;
+            const std::string high = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false, "\"high\"").prompt;
+            if (low != high) return ThinkControl::Effort;
+        } catch (const std::exception &) {
+        }
 
         // Does the model own a reasoning span — a `<think>`-style pair it opens and closes itself?
         //
@@ -120,10 +136,28 @@ ThinkControl probe_think_control(const common_chat_templates * tmpls) {
     }
 }
 
+const std::vector<std::string> & reasoning_effort_levels() {
+    static const std::vector<std::string> levels = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    return levels;
+}
+
+std::string normalize_reasoning_effort(const std::string & level) {
+    size_t b = 0, e = level.size();
+    while (b < e && std::isspace((unsigned char) level[b])) ++b;
+    while (e > b && std::isspace((unsigned char) level[e - 1])) --e;
+    std::string v;
+    for (size_t i = b; i < e; ++i) v += (char) std::tolower((unsigned char) level[i]);
+    for (const auto & known : reasoning_effort_levels()) {
+        if (v == known) return v;
+    }
+    return std::string();
+}
+
 bool build_turn_inputs(common_chat_templates_inputs & inputs,
                        std::vector<common_chat_msg> messages,
                        bool think,
-                       ThinkControl ctl) {
+                       ThinkControl ctl,
+                       const std::string & effort) {
     inputs.messages = std::move(messages);
     inputs.add_generation_prompt = true;
     inputs.use_jinja = true;
@@ -138,6 +172,15 @@ bool build_turn_inputs(common_chat_templates_inputs & inputs,
     // those, close the reasoning span in the prompt instead, so the model resumes at the first token
     // of its answer with the reasoning already behind it. Which models need this was measured at
     // open() (probe_think_control), not assumed.
+    // Effort templates take the request as a variable: thinking on keeps the template's own default effort.
+    if (ctl == ThinkControl::Effort) {
+        if (!think) {
+            inputs.chat_template_kwargs["reasoning_effort"] = "\"none\"";
+        } else if (const std::string level = normalize_reasoning_effort(effort); !level.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = "\"" + level + "\"";
+        }
+        return false;
+    }
     if (!think && ctl == ThinkControl::Prefill) {
         add_no_think_prefill(inputs);
         return true;

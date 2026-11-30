@@ -21,6 +21,9 @@ interface EngineBackend {
     /** Parsed "key=value" lines from the loaded model (arch, n_ctx, ...). */
     fun modelInfo(): Map<String, String>
 
+    /** Reasoning effort for the next turns on a model that reads one; ignored elsewhere. Fakes need no change. */
+    fun setReasoningEffort(effort: String) {}
+
     /** Blocking; see [NativeGenerationCallback]. */
     fun generate(
         system: String,
@@ -206,6 +209,8 @@ class NativeEngineBackend(private val bridge: EngineNativeBridge) : EngineBacken
     }
 
     override fun stop() = bridge.nativeStopGeneration()
+
+    override fun setReasoningEffort(effort: String) = bridge.nativeSetReasoningEffort(effort)
 
 
     override fun free() = bridge.nativeFreeModel()

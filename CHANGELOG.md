@@ -1,5 +1,63 @@
 # BigMoeOnEdge+ Changelog
 
+## 0.7.1 — 2026-11-27 (Inkling 2 Mini support, reasoning effort)
+
+Version 0.7.1, `versionCode` 21. Adds Thinking Machines Inkling 2 Mini and a reasoning-effort control on top of 0.7.0.
+Both Inkling 2 Mini files (Unsloth's root file and a `Mainline_Support` file) were reported to load and run on a
+device after the fixes below; nothing else in this entry has been run on a device, and the Kotlin tests have not been
+run (no Kotlin compiler or Gradle was available while writing it).
+
+### Reasoning effort
+- **New chat-bar control** (a sliders icon next to the thinking bulb), shown only when the loaded model's template reads
+  a reasoning effort (Inkling): Low, Medium, High (the default, what the template uses on its own), Extra high, Max. It applies from the
+  next message. Thinking off still asks for the template's lowest effort (not a level the user picks); the control is disabled then.
+- **Plumbing:** `ReasoningEffort` (validated levels), `EngineSettings.reasoningEffort`, `GenerationRequest.reasoningEffort`,
+  `EngineBackend.setReasoningEffort`, the JNI `nativeSetReasoningEffort`, `Session::set_reasoning_effort`, and the engine's
+  `effort` think-control mode passes the level to the template as `reasoning_effort`. An unknown name is never passed
+  on (the template raises on it). The API server does not take an effort per request yet.
+- Eight new strings, translated in all 15 language tables. Tests: `ReasoningEffortTest` (levels, normalisation, controller
+  hand-off with the fake backend).
+
+### Inkling 2 Mini support
+Source support for Thinking Machines Inkling 2 Mini (looped MoE, image input). Ported from llama.cpp PRs by hand to the
+older vendored tree; see `docs/INKLING_2_MINI.md` for the evidence, the adaptations, and what is unverified. The whole
+llama.cpp change is `patches/0007-inkling2-looped-moe-and-vision.patch`. Reported working on a device (text, both
+GGUF layouts) after two crash fixes; vision, tool calls, thinking control and MTP/DSpark were not exercised.
+- **Native engine:** nine upstream llama.cpp changes (#32217, #32429, #32657, #32694, #32704, #32294, #32381, #32366,
+  #32799) ported to the older vendored tree by hand where they did not apply: `inkling2` / `inkling2_loop` architectures,
+  relative-position bias attention with a looped cache-slot layout, NVFP4 expert scales, tokenizer, Jinja
+  `tojson(sort_keys=true)`, the Inkling chat parser, and the `inkling2v` vision tower. Every changed source passes a host
+  `-fsyntax-only` check; the Jinja engine was run on the real template (tools, tool calls, images, effort levels).
+- **Streaming across loop passes:** looped passes are cache slots with their own graph-node names; a slot-to-stored-layer
+  map (`llama_model_layer_phys`, `bmoe::tensor_names::set_slot_map`) makes the router hook see the stored layer, and
+  per-layer engine state is sized by stored layers. Host unit test added and passing.
+- **Unsloth root layout (`inkling2`, one block per layer visit):** a compatibility loader folds the per-visit metadata to
+  the stored layers, reads the older control tensor names and slices the two global message queries per core layer. It
+  has not seen a real file (tensor names and shapes are assumed from a PR description and the mainline converter); a
+  missing tensor reports the names the file has, and the load-failure message now includes the engine's own text.
+- **Crash fix (first decode):** the Inkling graph did not expand its logits the way every vendored graph does, so the
+  output chain and the `out_ids` input were missing from the graph and `set_inputs` aborted. Fixed, graph node budget
+  raised for the Inkling architectures.
+- **Crash fix (second device run):** the SITU expert activation scaled padded views, which the CPU scale kernel
+  rejects at run time; the inputs are made contiguous. Small tensors feeding F32-only CPU ops are cast to F32.
+- **DSpark groundwork:** Inkling graphs publish layer inputs by layer visit (`t_layer_inp`) for the drafter; the drafter
+  itself and its session wiring are not included. `tools/gguf_header_dump.py` dumps a GGUF header for diagnosis.
+- **Thinking control:** new `effort` mode for templates that read `reasoning_effort` instead of `enable_thinking`;
+  thinking off asks for the least reasoning (not guaranteed silent, per the model card).
+- **MTP is forced off** for Inkling architectures with a visible reason: Mini ships a DSpark block drafter
+  (`mtp.safetensors`), not an MTP head, and the original Inkling sidecar does not match it.
+- **`GgufInspector`** reads `block_count` and loop metadata in both the mainline (`inkling2_loop`) and Unsloth layouts.
+- **`AutoTuner`** counts layer visits: Mini's attention cache from its real geometry (752 MB at 16K), other looped
+  files from the size-based guess scaled by the visit ratio; speed scaled by the extra passes; looped models get the
+  lossless plan in every tier.
+- **`ModelFamilies`**: Inkling family marked `verified = false`; load errors explain the Unsloth-root layout and missing
+  architecture support.
+- **`.gguf_file` import**: Unsloth's `Mainline_Support` files are stored as `.gguf` on copy-import.
+- Auto settings screen shows a looped-model note; two new strings in all 15 language tables.
+- Tests: `GgufInspectorTest`, `ModelFamiliesTest`, `AutoTunerTest`, new `InklingCompatibilityTest`, `tensor_names_test.cpp`
+  (the Kotlin tests were not run).
+- Not done: DSpark speculation, automatic mmproj pairing for Unsloth's nameless projector files, an effort value per API request.
+
 ## 0.7.0 — 2026-11-04 (engine synced to upstream BigMoeOnEdge 0.39.0)
 
 Version 0.7.0, `versionCode` 20. The native engine moves from the 0.28.1-compatible tree (plus the partial

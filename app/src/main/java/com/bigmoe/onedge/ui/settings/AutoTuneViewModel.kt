@@ -18,6 +18,7 @@ import com.bigmoe.onedge.core.GenerationRequest
 import com.bigmoe.onedge.core.GgufInspector
 import com.bigmoe.onedge.core.ModelFacts
 import com.bigmoe.onedge.core.ModelFile
+import com.bigmoe.onedge.core.ModelFamilies
 import com.bigmoe.onedge.core.ModelManager
 import com.bigmoe.onedge.core.LoadAdvice
 import com.bigmoe.onedge.core.SpecSource
@@ -232,7 +233,11 @@ class AutoTuneViewModel(
                     sizeBytes = file?.sizeBytes ?: File(path).length(),
                     kind = summary.kind,
                     expertCount = summary.expertCount,
-                    expertUsed = used
+                    expertUsed = used,
+                    loop = summary.loop,
+                    blockCount = summary.blockCount,
+                    kvLayout = ModelFamilies.kvLayoutFor(summary),
+                    loopWorkFactor = ModelFamilies.loopWorkFactorFor(summary)
                 )
             }
             _ui.update { it.copy(selectedPath = path, facts = facts) }
