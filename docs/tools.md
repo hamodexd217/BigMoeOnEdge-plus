@@ -29,3 +29,8 @@ approval, JavaScript runs in an offline WebView sandbox with no JS bridge, and a
 
 Tool access: Settings -> Tool access and the chat's wrench menu hold the same three switches (Files, Code, Utilities); the
 web tools follow the globe button. The model uses an enabled tool on its own when it decides it needs one.
+
+## Smart tool routing
+An optional switch (Settings → Tools, or the tools menu in the chat) replaces the full tool descriptions in the system prompt by a
+short summary of each tool group; every tool starts off and the model turns tools on and off itself with the hidden `manage_tools`
+tool. See docs/tool-routing.md.

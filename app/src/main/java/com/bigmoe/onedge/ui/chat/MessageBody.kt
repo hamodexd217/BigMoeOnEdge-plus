@@ -82,9 +82,15 @@ fun MessageBody(
                     val isNativeUiBlock = dedicatedFence || jsonFence
                     // Once streaming is over an unclosed block is still parsed (the model forgot the closing fence
                     // or was cut off); while streaming it waits for the closing fence.
-                    val nativeUi = if (isNativeUiBlock && (block.closed || !isStreaming)) {
-                        remember(block.code) { NativeUiParser.parse(block.code) }
-                    } else null
+                    // While it is still being written the card is drawn from what is complete so far (whole items only), so it
+                    // grows one item at a time; re-reading every few dozen characters keeps that cheap. A plain ```json block is
+                    // only recognised as a card once it is closed.
+                    val nativeUi = when {
+                        !isNativeUiBlock -> null
+                        block.closed || !isStreaming -> remember(block.code) { NativeUiParser.parse(block.code) }
+                        dedicatedFence -> remember(block.code.length / 48) { NativeUiParser.parseStreaming(block.code) }
+                        else -> null
+                    }
                     when {
                         nativeUi != null -> NativeUiComponents(nativeUi, onNativeUiAction)
                         isNativeUiBlock && isStreaming -> NativeUiStatus(tr("Preparing interactive view…"))

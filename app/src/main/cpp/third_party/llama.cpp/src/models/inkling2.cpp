@@ -97,6 +97,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 
     // output
     output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
+    prec_policy.set_acc(output, GGML_PREC_F32);
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, 0);
 
@@ -157,18 +158,13 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
-}
-
-// small tensors that feed pad / ssm_conv / repeat run as F32 on the CPU, whatever type the file stores them in
-static ggml_tensor * as_f32(ggml_context * ctx, ggml_tensor * t) {
-    return t && t->type != GGML_TYPE_F32 ? ggml_cast(ctx, t, GGML_TYPE_F32) : t;
+    return std::make_unique<graph>(params);
 }
 
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
 ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
     if (scale) {
-        cur = ggml_mul(ctx0, cur, as_f32(ctx0, scale));
+        cur = ggml_mul(ctx0, cur, scale);
     }
 
     ggml_tensor * norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur)));
@@ -187,30 +183,12 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     }
     states = ggml_rms_norm(ctx0, states, 1e-6f);
 
-    ggml_tensor * queries = ggml_repeat(ctx0, as_f32(ctx0, query), ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
     return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
-}
-
-void llama_model_inkling2::graph::build_conv_state_store(llm_graph_input_rs * inp, ggml_tensor * state, ggml_tensor * x, int64_t d_conv, size_t offset) {
-    // slot 0 = the final state, slot s = the state s tokens back (partial rollback for speculative decoding)
-    const int64_t K         = cparams.n_rs_seq > 0 ? (int64_t) cparams.n_rs_seq + 1 : 1;
-    const int64_t n_written = std::min<int64_t>(ubatch.n_seq_tokens, K);
-
-    const auto   mem_size = inp->mctx->get_size();
-    const auto   kv_head  = inp->mctx->get_head();
-    const size_t row_size = ggml_row_size(state->type, hparams.n_embd_r());
-
-    for (int64_t slot = 0; slot < n_written; ++slot) {
-        ggml_tensor * src = ggml_view_3d(ctx0, x, d_conv, x->ne[1], x->ne[2], x->nb[1], x->nb[2],
-                (x->ne[0] - d_conv - slot)*ggml_element_size(x));
-        ggml_tensor * dst = ggml_view_3d(ctx0, state, d_conv, x->ne[1], x->ne[2], ggml_row_size(state->type, d_conv), state->nb[1],
-                ((size_t) slot*mem_size + kv_head)*row_size + offset);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
-    }
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -235,7 +213,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
-    ggml_tensor * out = ggml_ssm_conv(ctx0, x, as_f32(ctx0, weight));
+    ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 
     if (dynamic) {
@@ -371,13 +349,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
-        const int64_t n_stream = (is_swa ? attn->self_kq_mask_swa : attn->self_kq_mask)->ne[3];
+        const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
         const int64_t n_kv     = rel_pos->ne[0];
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, as_f32(ctx0, layer.attn_rel_bias), 0, 1, 0, 0), Rcur);
+        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
@@ -429,10 +407,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
             il,
             nullptr,
-            layer.ffn_gate_up_exps,
-            layer.ffn_up_exps_s,
-            layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s);
+            layer.ffn_gate_up_exps);
 
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
     cb(cur, "ffn_out", il);
@@ -459,7 +434,6 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     // lm_head
     cur = build_lora_mm(model.output, cur);
-    ggml_prec_set_acc(cur, GGML_PREC_F32);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
@@ -472,13 +446,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
-
-    // the vendored graph does not expand its outputs for the model: without this the whole output chain, and the
-    // out_ids input that feeds it, is missing from the graph and set_inputs() hits an input that was never allocated
-    ggml_build_forward_expand(gf, cur);
 }
 
-llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params), model(model) {
+llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_inputs();
 
     std::vector<ggml_tensor *> blocks;

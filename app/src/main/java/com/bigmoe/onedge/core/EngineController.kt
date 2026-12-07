@@ -102,8 +102,12 @@ class EngineController(
             // Keep MTP off where it is known not to apply (Inkling 2 Mini ships a DSpark drafter, not an MTP head)
             // instead of failing the whole load; the reason is surfaced as the load warning.
             val mtpBlock = if (requested.spec == SpecSource.MTP) ModelFamilies.mtpIncompatibleReason(summary.architecture) else null
-            val req = if (mtpBlock != null) requested.copy(spec = SpecSource.OFF) else requested
-            val wantsSeparateDraft = req.spec == SpecSource.MTP && !draftPath.isNullOrBlank()
+            // DSpark has no drafter inside the target file: without the attached drafter GGUF it cannot run.
+            val dsparkBlock = if (requested.spec == SpecSource.DSPARK && draftPath.isNullOrBlank())
+                "DSpark needs its drafter GGUF attached to this model on the Models page. Speculation was turned off for this load." else null
+            val specBlock = mtpBlock ?: dsparkBlock
+            val req = if (specBlock != null) requested.copy(spec = SpecSource.OFF) else requested
+            val wantsSeparateDraft = req.spec.usesDraftFile(true) && !draftPath.isNullOrBlank()
             // A separate MTP sidecar must not disable streaming for the target MoE model. Keep the
             // normal auto policy: MoE target experts stream from storage; the independent sidecar
             // uses mmap because its tensors belong to a different GGUF/offset map.
@@ -113,7 +117,7 @@ class EngineController(
             val csv = if (config.metricsCsv) csvPathProvider() else null
             var activeConfig = config
             var activeDraftPath: String? = if (wantsSeparateDraft) draftPath else null
-            var warning: String? = mtpBlock
+            var warning: String? = specBlock
             var error = try {
                 backend.load(modelPath, activeConfig, csv, mmprojPath, activeDraftPath)
             } catch (e: UnsatisfiedLinkError) {
@@ -135,10 +139,12 @@ class EngineController(
                 if (plainError == null) {
                     activeConfig = plainConfig
                     activeDraftPath = null
-                    warning = "Separate MTP draft failed to load ($draftError). Loaded with normal decoding; speculation is OFF."
+                    warning = if (req.spec == SpecSource.DSPARK)
+                        "The DSpark drafter failed to load ($draftError). Loaded with normal decoding; speculation is OFF."
+                    else "Separate MTP draft failed to load ($draftError). Loaded with normal decoding; speculation is OFF."
                     error = null
                 } else {
-                    error = "Separate MTP draft failed: $draftError\nFallback without speculation also failed: $plainError"
+                    error = "${if (req.spec == SpecSource.DSPARK) "DSpark drafter" else "Separate MTP draft"} failed: $draftError\nFallback without speculation also failed: $plainError"
                 }
             }
             if (error != null) {

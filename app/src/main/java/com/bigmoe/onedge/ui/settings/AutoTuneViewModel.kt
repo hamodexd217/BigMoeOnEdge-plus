@@ -21,7 +21,6 @@ import com.bigmoe.onedge.core.ModelFile
 import com.bigmoe.onedge.core.ModelFamilies
 import com.bigmoe.onedge.core.ModelManager
 import com.bigmoe.onedge.core.LoadAdvice
-import com.bigmoe.onedge.core.SpecSource
 import com.bigmoe.onedge.core.applyTo
 import com.bigmoe.onedge.data.local.AutoSaveStore
 import com.bigmoe.onedge.data.local.datastore.EngineSettingsDataStore
@@ -328,7 +327,7 @@ class AutoTuneViewModel(
             val ready = engineController.state.value as? EngineState.Ready ?: return@launch
             val base = dataStore.settingsFlow.first()
             val s = store.settingsForModelPath(ready.info.path, base)
-            val draft = if (s.spec == SpecSource.MTP && s.separateMtpDraftEnabled)
+            val draft = if (s.spec.usesDraftFile(s.separateMtpDraftEnabled))
                 modelManager.draftForModel(ready.info.path) else null
             _ui.update { it.copy(reloadNeeded = false, busy = tr("Reloading the model…")) }
             val err = engineController.loadModel(ready.info.path, s.toLoadConfig(), ready.info.mmprojPath, draft)
@@ -466,7 +465,7 @@ class AutoTuneViewModel(
                 withContext(NonCancellable) {
                     _ui.update { it.copy(measuring = false, busy = tr("Restoring your previous model…")) }
                     if (previous != null) {
-                        val draft = if (before.spec == SpecSource.MTP && before.separateMtpDraftEnabled)
+                        val draft = if (before.spec.usesDraftFile(before.separateMtpDraftEnabled))
                             modelManager.draftForModel(previous.path) else null
                         engineController.loadModel(previous.path, before.toLoadConfig(), previous.mmprojPath, draft)
                     } else {

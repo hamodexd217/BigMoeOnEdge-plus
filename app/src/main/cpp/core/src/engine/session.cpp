@@ -126,6 +126,16 @@ void mtmd_capture_log(enum ggml_log_level level, const char * text, void * user_
 namespace {
 
 using detail::batch_fill;
+
+// llama.cpp's speculation takes a common_batch (a wrapper that also describes each entry); the engine keeps filling a plain
+// llama_batch for llama_decode, so mirror it for the speculative process() call.
+static common_batch to_common_batch(llama_context * ctx, const llama_batch & b) {
+    common_batch out(ctx);
+    for (int i = 0; i < b.n_tokens; ++i) {
+        out.add(b.token[i], b.pos[i], b.seq_id[i][0], b.logits[i] != 0);
+    }
+    return out;
+}
 using detail::PrefillTally;
 
 using clock_t_ = std::chrono::steady_clock;
@@ -441,6 +451,10 @@ struct Session::Impl {
     common_speculative_ptr mtp;
     // Serves both roles on the speculative path, never both at once: a prefill chunk (up to
     // n_batch tokens, logits on the last) and a verify pass (1 + draft_max tokens, logits on all).
+    // DSpark guard state (see SpecConfig::dspark_*): requests in a row that lost the speed check, and whether the
+    // drafter's KV no longer mirrors the target's (speculation stopped mid-request, so tokens were decoded without feeding it).
+    int dspark_strikes = 0;
+    bool dspark_stale = false;
     llama_batch mtp_batch{};
     bool mtp_batch_owned = false; // whether mtp_batch holds a llama_batch_init allocation to free
     std::vector<llama_token> draft_buf;
@@ -971,6 +985,12 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
     im.arch = arch;
     if (cfg.spec.is_mtp() && cfg.spec.mtp_head.empty() && im.n_layer_nextn <= 0)
         return fail("MTP requested, but this GGUF has no embedded nextn/MTP block. Attach a separate MTP-only GGUF in Models, or use n-gram speculation.");
+    if (cfg.spec.is_dspark()) {
+        if (cfg.spec.mtp_head.empty())
+            return fail("DSpark requested, but no drafter GGUF was given. Attach the DSpark drafter in Models, or turn speculation off.");
+        if (im.prefill)
+            return fail("DSpark does not run together with NPU prefill (the drafter needs the target's layer inputs). Turn one of them off.");
+    }
     if (cfg.spec.is_mtp() && !cfg.spec.mtp_head.empty() && std::strcmp(arch, "qwen4exp") != 0)
         return fail("A separate MTP draft is currently supported only for Qwen4Exp targets (general.architecture=qwen4exp).");
 
@@ -1151,6 +1171,53 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
         llama_set_n_threads(ctx_dft, cfg.n_threads, cfg.n_threads_batch);
     }
 
+    // DSpark: the block drafter is a model of its own (arch "dflash") whose context reads the target's layer inputs through
+    // ctx_other, the way upstream's common_speculative_init_result builds it (common/speculative.cpp). It runs on the host.
+    if (cfg.spec.is_dspark()) {
+        llama_model_params draft_mparams = llama_model_default_params();
+        draft_mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        draft_mparams.use_extra_bufts = false;
+        draft_mparams.n_gpu_layers = 0;
+        llama_model * draft_model = llama_model_load_from_file(cfg.spec.mtp_head.c_str(), draft_mparams);
+        if (!draft_model) return fail("failed to load the DSpark drafter GGUF: " + cfg.spec.mtp_head);
+        im.model_dft.reset(draft_model);
+        char draft_arch[128] = {0};
+        llama_model_meta_val_str(draft_model, "general.architecture", draft_arch, sizeof(draft_arch));
+        if (std::strcmp(draft_arch, "dflash") != 0)
+            return fail(std::string("the selected draft GGUF is not a DSpark drafter (general.architecture is '") + draft_arch + "', expected 'dflash').");
+        if (llama_model_dflash_variant(draft_model) != LLAMA_DFLASH_VARIANT_DSPARK)
+            return fail("the selected draft GGUF is a DFlash-family drafter but not a DSpark one; only DSpark is wired.");
+        const uint32_t n_extract = llama_model_target_layer_ids_n(draft_model);
+        const int32_t * extract_ids = llama_model_target_layer_ids(draft_model);
+        if (n_extract == 0 || extract_ids == nullptr) return fail("the DSpark drafter lists no target layers to read.");
+        // The ids count LAYER INPUTS of the unrolled stack, the way upstream sizes its table (n_layer() + 1 entries: id n_layer is the
+        // output of the last layer). For a looped model (Inkling 2 Mini) that is the number of cache slots, not im.n_layer, which counts
+        // stored layers (24 where the stack has 48 slots).
+        const int n_slots = llama_model_n_layer(model);
+        for (uint32_t k = 0; k < n_extract; ++k) {
+            if (!SpecConfig::dspark_layer_id_ok(extract_ids[k], n_slots))
+                return fail("the DSpark drafter reads target layer " + std::to_string(extract_ids[k]) +
+                            ", but this model's stack has only " + std::to_string(n_slots) + " layers; it belongs to another model.");
+        }
+        if (llama_vocab_n_tokens(llama_model_get_vocab(draft_model)) != llama_vocab_n_tokens(llama_model_get_vocab(model)))
+            return fail("the DSpark drafter's vocabulary differs from the target's; choose the drafter made for this model.");
+
+        llama_context_params dparams = cparams;
+        dparams.n_rs_seq = 0;          // the drafter keeps no recurrent snapshots
+        dparams.ctx_other = ctx;       // where it reads the target's layer inputs from
+        dparams.cb_eval = nullptr;     // the drafter is not part of the target streamer's layer/offset map
+        dparams.cb_eval_user_data = nullptr;
+        dparams.type_k = GGML_TYPE_F16; // upstream's default for a draft context; a quantized cache would need flash attention
+        dparams.type_v = GGML_TYPE_F16;
+        // A block decode produces draft_max + 1 outputs per sequence (upstream: n_parallel * (n_max + 1), also per sequence).
+        dparams.n_outputs_max = (uint32_t) (cfg.spec.draft_max + 1);
+        dparams.n_outputs_max_per_seq = (uint32_t) (cfg.spec.draft_max + 1);
+        llama_context * ctx_dft = llama_init_from_model(draft_model, dparams);
+        if (!ctx_dft) return fail("failed to create the DSpark drafter context");
+        im.ctx_dft.reset(ctx_dft);
+        llama_set_n_threads(ctx_dft, cfg.n_threads, cfg.n_threads_batch);
+    }
+
     // Opt-in sampling. temp <= 0 leaves smpl null and the decode loop on argmax — the deterministic
     // default the byte-identity gates rely on. temp > 0 builds the standard chain, using only the
     // public llama_sampler_* API (hard rule 1): common_sampler lives in the non-stable common layer.
@@ -1187,6 +1254,23 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
         im.mtp.reset(common_speculative_init(sp, /*n_seq*/ 1));
         if (!im.mtp) return fail("failed to initialise MTP speculative decoding");
     }
+    if (cfg.spec.is_dspark()) {
+        common_params_speculative sp;
+        sp.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK};
+        sp.draft.n_max = cfg.spec.draft_max; // clamped to the drafter's trained block size inside upstream's init
+        sp.draft.n_min = 0;
+        sp.draft.p_min = 0.0f; // a p_min above 0 needs the drafter's confidence head; upstream throws without it
+        sp.draft.ctx_tgt = ctx;
+        sp.draft.ctx_dft = im.ctx_dft.get();
+        // The constructor turns on the target's layer-input extraction and may throw (unsupported combination, a drafter
+        // without the metadata it expects); a throw must end up as a load error, not cross the JNI boundary.
+        try {
+            im.mtp.reset(common_speculative_init(sp, /*n_seq*/ 1));
+        } catch (const std::exception & e) {
+            return fail(std::string("failed to initialise DSpark speculative decoding: ") + e.what());
+        }
+        if (!im.mtp) return fail("failed to initialise DSpark speculative decoding");
+    }
 
     // The wide verify batch belongs to the loop, not to a source: whoever drafted, the target is
     // handed 1 + draft_max positions in one decode. Allocated for any speculation, which is what
@@ -1213,7 +1297,7 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
             // GGUF and deliberately has no target RouterHook callback; process it during capture
             // only for the embedded case. The target model's experts remain streamed either way.
             if (cfg.spec.mtp_head.empty() &&
-                !common_speculative_process(im.mtp.get(), im.mtp_batch))
+                !common_speculative_process(im.mtp.get(), to_common_batch(ctx, im.mtp_batch)))
                 return fail("MTP capture warm-up failed: the draft context could not process the batch");
         } else {
             llama_batch warm = llama_batch_get_one(&warm_tok, 1);
@@ -1487,7 +1571,7 @@ std::unique_ptr<Session> Session::open(const SessionConfig & cfg,
         ri.compute_trace_layers = cfg.compute_trace_layers;
         ri.cache_type_k = kv_cache_type_name(im.cache_type_k_eff); // what was allocated, after any V fallback
         ri.cache_type_v = kv_cache_type_name(im.cache_type_v_eff);
-        ri.spec = cfg.spec.is_mtp() ? "mtp" : cfg.spec.is_ngram() ? "ngram" : "off";
+        ri.spec = cfg.spec.is_mtp() ? "mtp" : cfg.spec.is_dspark() ? "dspark" : cfg.spec.is_ngram() ? "ngram" : "off";
         ri.spec_draft_max = cfg.spec.enabled() ? cfg.spec.draft_max : 0;
         ri.mtp_p_min = cfg.spec.is_mtp() ? cfg.spec.draft_p_min : 0.0f;
         ri.ngram_min_match = cfg.spec.is_ngram() ? cfg.spec.ngram_min_match : 0;
@@ -1654,6 +1738,7 @@ RunResult Session::generate(const GenerateRequest & req,
     }
     if (im.kv_has_media || image_turn) {
         im.clear_memory(ctx);
+        im.dspark_stale = false; // both contexts are empty again
         if (im.ctx_dft) im.clear_memory(im.ctx_dft.get());
         im.forget_kv_tokens();
         im.kv_has_media = false;
@@ -1670,6 +1755,7 @@ RunResult Session::generate(const GenerateRequest & req,
         // The draft context tracks the target's positions and must be dropped with it, or the first
         // draft of the new conversation is conditioned on the previous one.
         if (im.ctx_dft) llama_memory_clear(llama_get_memory(im.ctx_dft.get()), true);
+        im.dspark_stale = false;
         im.chat_history.clear();
         im.forget_kv_tokens();
         // A new chat resets the sampler RNG, so a fixed seed reproduces the same transcript from a
@@ -1707,8 +1793,8 @@ RunResult Session::generate(const GenerateRequest & req,
             inputs.parallel_tool_calls = true;
             inputs.json_schema = req.json_schema;
             common_chat_params cp = common_chat_templates_apply(im.chat_tmpls.get(), inputs);
-            prompt = cp.prompt;
-            parse_params = detail::build_parse_params(cp);
+            prompt = cp.prompt.str();
+            parse_params = detail::build_parse_params(cp, im.vocab);
             std::string grammar_err;
             const bool grammar_ready = grammar.init(cp, im.vocab, grammar_err);
             if (structured && (!grammar_ready || !grammar.active()))
@@ -1757,8 +1843,8 @@ RunResult Session::generate(const GenerateRequest & req,
             prefilled_answer = detail::build_turn_inputs(inputs, im.chat_history, req.think, im.think_ctl, im.effort_now());
 
             common_chat_params cp = common_chat_templates_apply(im.chat_tmpls.get(), inputs);
-            prompt = cp.prompt;
-            parse_params = detail::build_parse_params(cp);
+            prompt = cp.prompt.str();
+            parse_params = detail::build_parse_params(cp, im.vocab);
         } catch (const std::exception & e) {
             std::fprintf(stderr, "bmoe: chat template apply failed (%s); using raw prompt\n", e.what());
             im.chat_history.resize(history_base);
@@ -1868,7 +1954,8 @@ RunResult Session::generate(const GenerateRequest & req,
         std::string content;   // the answer, reasoning stripped
         std::string reasoning; // the thinking span, empty unless the parser split one out
     };
-    auto shown_view = [&](const std::string & raw, bool partial) -> ShownView {
+    auto shown_view = [&](const common_chat_input & in, bool partial) -> ShownView {
+        const std::string & raw = in.text;
         if (!chat_on) return {raw, ""};
         // A prefilled turn resumes mid-answer: the reasoning span and the turn header the parser
         // anchors on are already in the prompt, not in the stream, so there is nothing to strip —
@@ -1877,7 +1964,7 @@ RunResult Session::generate(const GenerateRequest & req,
         // disguise a model this mechanism does not work on; the honest report is ThinkControl::None.)
         if (prefilled_answer) return {raw, ""};
         try {
-            common_chat_msg msg = common_chat_parse(raw, partial, parse_params);
+            common_chat_msg msg = common_chat_parse(in, partial, parse_params);
             return {msg.content, msg.reasoning_content};
         } catch (const std::exception & e) {
             detail::warn_parse_failed_once(e.what());
@@ -1923,6 +2010,9 @@ RunResult Session::generate(const GenerateRequest & req,
             }
         }
     }
+
+    // A drafter that stopped being fed mid-request is back in step once the target starts from an empty KV again.
+    if (n_common == 0) im.dspark_stale = false;
 
     // Where a rollback leaves the KV. Normally the state before this turn (n_common). A stateless chat
     // turn that was cancelled AFTER its prefill keeps the prompt (set right after the prefill below): the
@@ -2018,8 +2108,12 @@ RunResult Session::generate(const GenerateRequest & req,
     // context it never uses.
     // A grammar has its own token state. Until grammar state is carried across speculative drafts,
     // keep grammar-constrained turns on the verified one-token path; ordinary chat keeps MTP untouched.
-    const bool spec_on = im.cfg.spec.enabled() && !image_turn && !grammar.active();
-    const bool mtp_on = im.mtp != nullptr && !image_turn && !grammar.active();
+    // DSpark stays out of a request while its guard has switched it off (two lost requests in a row: until the model is loaded
+    // again) or while the drafter's KV is behind the target's (see dspark_stale). A plain decode is the floor either way.
+    const bool dspark_held_back = im.cfg.spec.is_dspark() &&
+        (im.dspark_strikes >= SpecConfig::dspark_max_strikes || im.dspark_stale);
+    bool spec_on = im.cfg.spec.enabled() && !image_turn && !grammar.active() && !dspark_held_back;
+    bool mtp_on = im.mtp != nullptr && !image_turn && !grammar.active() && !dspark_held_back;
 #ifdef BMOE_HAVE_MTMD
     if (image_turn) {
         im.kv_has_media = true;
@@ -2092,7 +2186,7 @@ RunResult Session::generate(const GenerateRequest & req,
             // streamer for the MTP head's experts. place() is idempotent and the next chunk (or the
             // line after the loop) places again, so this costs three stores per tensor.
             im.place_prefill(false);
-            if (!common_speculative_process(im.mtp.get(), pf))
+            if (!common_speculative_process(im.mtp.get(), to_common_batch(ctx, pf)))
                 return fail("MTP draft context failed to process the prefill batch");
         }
     }
@@ -2128,6 +2222,8 @@ RunResult Session::generate(const GenerateRequest & req,
     // ── greedy generation ──
     res.ok = true;
     std::string gen;
+    // The same text with the token behind each piece: the chat parser matches special tokens by id, not by their spelling.
+    common_chat_input gen_in;
     int n_gen = 0;
     double gen_seconds = 0.0;
 
@@ -2267,6 +2363,18 @@ RunResult Session::generate(const GenerateRequest & req,
     bool stop_hit = false;     // a stateless-chat stop string matched
     std::string stop_seq;
     bool natural_end = false;  // the model ended the turn itself (end-of-generation token)
+
+    // DSpark "off when slower" (SpecConfig::dspark_*). Per request: first steps that draft nothing, which are a plain decode
+    // that still feeds the drafter, then speculative steps; the two are compared by wall time per confirmed token. If speculation
+    // does not win, it stops for the rest of the request and counts a strike. A request shorter than the probe just stays in
+    // the probe. Only DSpark uses this; the MTP and n-gram loops are untouched.
+    enum class Probe { plain, spec, decided };
+    Probe dspark_probe = (mtp_on && im.cfg.spec.is_dspark()) ? Probe::plain : Probe::decided;
+    int dspark_steps = 0;
+    double dspark_plain_s = 0.0;
+    int dspark_plain_n = 0;
+    double dspark_spec_s = 0.0;
+    long long dspark_spec_tokens = 0;
     while (n_gen < n_predict) {
         if (llama_vocab_is_eog(im.vocab, tok)) {
             natural_end = true;
@@ -2280,7 +2388,7 @@ RunResult Session::generate(const GenerateRequest & req,
         int n_draft = 0;
         double draft_s = 0.0;                       // this group's drafting + catch-up (see below)
         const int room = n_predict - n_gen - 1; // tokens still wanted after `tok` itself
-        if (spec_on && room > 0) {
+        if (spec_on && room > 0 && dspark_probe != Probe::plain) {
             const auto d0 = clock_t_::now();
             const uint64_t db0 = moe.enabled ? im.source.stats().read_bytes : 0;
             im.draft_buf.clear();
@@ -2409,7 +2517,7 @@ RunResult Session::generate(const GenerateRequest & req,
                 const auto p0 = clock_t_::now();
                 const uint64_t pb0 = moe.enabled ? im.source.stats().read_bytes : 0;
                 batch_fill(im.mtp_batch, verify_toks.data(), 1 + n_acc, n_past, /*all_logits*/ false);
-                if (!common_speculative_process(im.mtp.get(), im.mtp_batch))
+                if (!common_speculative_process(im.mtp.get(), to_common_batch(ctx, im.mtp_batch)))
                     return fail("MTP draft context failed to process the verify batch");
                 draft_s += secs(p0, clock_t_::now());
                 if (moe.enabled) im.mtp_draft_read_bytes += im.source.stats().read_bytes - pb0;
@@ -2424,7 +2532,38 @@ RunResult Session::generate(const GenerateRequest & req,
                 if (!llama_memory_seq_rm(llama_get_memory(ctx), /*seq*/ 0, keep, -1))
                     return fail("failed to roll back the rejected draft tokens from the KV cache");
             }
-            if (mtp_on) common_speculative_accept(im.mtp.get(), /*seq*/ 0, (uint16_t) n_acc);
+            if (mtp_on && dspark_probe != Probe::plain) common_speculative_accept(im.mtp.get(), /*seq*/ 0, (uint16_t) n_acc);
+        }
+
+        // DSpark guard bookkeeping (see the declaration above). draft_s already holds this step's drafting and catch-up time.
+        if (dspark_probe != Probe::decided) {
+            const double decode_s = secs(s0, s1);
+            if (dspark_probe == Probe::plain) {
+                // The first step is cold (graph build, cache warm-up) and is not counted.
+                if (dspark_steps > 0) { dspark_plain_s += decode_s; ++dspark_plain_n; }
+                if (++dspark_steps >= SpecConfig::dspark_probe_plain_steps) { dspark_probe = Probe::spec; dspark_steps = 0; }
+            } else {
+                dspark_spec_s += decode_s + draft_s;
+                dspark_spec_tokens += (long long) confirmed.size();
+                if (++dspark_steps >= SpecConfig::dspark_probe_spec_steps) {
+                    dspark_probe = Probe::decided;
+                    const double plain_per_tok = dspark_plain_n > 0 ? dspark_plain_s / dspark_plain_n : 0.0;
+                    const double spec_per_tok = dspark_spec_tokens > 0 ? dspark_spec_s / (double) dspark_spec_tokens : 0.0;
+                    const bool wins = SpecConfig::dspark_wins(plain_per_tok, spec_per_tok);
+                    std::fprintf(stderr, "bmoe: DSpark check: %.1f ms/token speculating vs %.1f ms/token plain -> %s\n",
+                                 spec_per_tok * 1000.0, plain_per_tok * 1000.0, wins ? "keeping it on" : "switching it off");
+                    if (wins) {
+                        im.dspark_strikes = 0;
+                    } else {
+                        ++im.dspark_strikes;
+                        // From here on this request decodes plainly and stops feeding the drafter, so its KV is
+                        // behind the target's until the next request that starts from an empty one.
+                        im.dspark_stale = true;
+                        spec_on = false;
+                        mtp_on = false;
+                    }
+                }
+            }
         }
 
         // ── emit ──
@@ -2453,6 +2592,7 @@ RunResult Session::generate(const GenerateRequest & req,
             int np = llama_token_to_piece(im.vocab, out, piece, sizeof(piece), 0, true);
             std::string delta = np > 0 ? std::string(piece, np) : std::string();
             gen += delta;
+            gen_in.append(delta, out);
             if (chat_on) im.kv_tokens.push_back(out); // this token is now in the KV
             if (spec_on) mtp_ctx.push_back(out);
             ++n_gen;
@@ -2472,7 +2612,7 @@ RunResult Session::generate(const GenerateRequest & req,
             // Only when someone will read it: the parser cannot resume, so this re-parses everything
             // generated so far on every token, and off the chat path it is a full copy of the same.
             if (req.render_text || stateless) {
-                ShownView sv = shown_view(gen, /*partial*/ true);
+                ShownView sv = shown_view(gen_in, /*partial*/ true);
                 m.text = std::move(sv.content);
                 m.reasoning = std::move(sv.reasoning);
                 if (stateless && !req.stop.empty()) {
@@ -2673,7 +2813,7 @@ RunResult Session::generate(const GenerateRequest & req,
     bool final_parsed = false;
     if (chat_on && (!prefilled_answer || structured)) {
         try {
-            final_msg = common_chat_parse(gen, /*is_partial*/ false, parse_params);
+            final_msg = common_chat_parse(gen_in, /*is_partial*/ false, parse_params);
             final_parsed = true;
         } catch (const std::exception & e) {
             if (structured) {

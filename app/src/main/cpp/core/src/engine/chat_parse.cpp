@@ -12,11 +12,13 @@
 
 namespace bmoe::detail {
 
-common_chat_parser_params build_parse_params(const common_chat_params & cp) {
+common_chat_parser_params build_parse_params(const common_chat_params & cp, const llama_vocab * vocab) {
     common_chat_parser_params pp(cp);
-    // The converting constructor drops the grammar; load it so the parser can actually match.
-    pp.parser.load(cp.parser);
-    pp.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    // The converting constructor drops the parser; copy it so it can actually match.
+    pp.parser = cp.parser;
+    // ... and it keeps the generation prompt as plain text (every token NULL). Tokenize it like upstream does.
+    if (vocab != nullptr && !cp.generation_prompt.empty())
+        pp.generation_prompt = common_chat_input_tokenize(vocab, cp.generation_prompt);
     return pp;
 }
 

@@ -81,6 +81,8 @@ fun ChatInputBar(
     effortSupported: Boolean = false,
     reasoningEffort: String = ReasoningEffort.DEFAULT,
     onSelectReasoningEffort: (String) -> Unit = {},
+    thinkingLevel: String = ReasoningEffort.MAX,
+    onSelectThinkingLevel: (String) -> Unit = {},
     pendingAttachments: List<PendingAttachment>,
     onAddAttachment: (android.net.Uri, AttachmentKind) -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -92,6 +94,8 @@ fun ChatInputBar(
     onToggleToolUtilities: () -> Unit,
     toolsExternalEnabled: Boolean = false,
     onToggleToolExternal: () -> Unit = {},
+    toolRoutingEnabled: Boolean = false,
+    onToggleToolRouting: () -> Unit = {},
     nativeUiEnabled: Boolean = false,
     onToggleNativeUi: () -> Unit = {},
     chooseFromOptions: Boolean = false,
@@ -255,6 +259,44 @@ fun ChatInputBar(
                         enabled = thinkingSwitchable,
                         onClick = onToggleThinking
                     )
+                    if (!effortSupported && thinkingSwitchable) {
+                        // A model whose template takes no effort still gets the five levels: they cap how long it may think.
+                        Box {
+                            ToggleIcon(
+                                icon = Icons.Default.Tune,
+                                on = isThinkingEnabled && ReasoningEffort.normalizeThinkingLevel(thinkingLevel) != ReasoningEffort.MAX,
+                                description = tr("Thinking length: {0}", effortLabel(ReasoningEffort.normalizeThinkingLevel(thinkingLevel))),
+                                enabled = isThinkingEnabled,
+                                onClick = { effortMenu = true }
+                            )
+                            DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
+                                Text(
+                                    tr("Thinking length"),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                ReasoningEffort.LEVELS.forEach { level ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                (if (level == ReasoningEffort.normalizeThinkingLevel(thinkingLevel)) "\u2713 " else "    ") +
+                                                    effortLabel(level) + thinkingLevelSuffix(level)
+                                            )
+                                        },
+                                        onClick = {
+                                            onSelectThinkingLevel(level)
+                                            effortMenu = false
+                                        }
+                                    )
+                                }
+                                Text(
+                                    tr("Caps how long the model may think before it has to answer. Max has no cap."),
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
                     if (effortSupported) {
                         Box {
                             ToggleIcon(
@@ -315,6 +357,11 @@ fun ChatInputBar(
                                 label = tr("External"),
                                 checked = toolsExternalEnabled,
                                 onCheckedChange = onToggleToolExternal
+                            )
+                            ToolToggleRow(
+                                label = tr("Smart tool routing"),
+                                checked = toolRoutingEnabled,
+                                onCheckedChange = onToggleToolRouting
                             )
                             ToolToggleRow(
                                 label = tr("Native UI"),
@@ -402,6 +449,12 @@ private fun AttachmentChip(item: PendingAttachment, onRemove: () -> Unit) {
 }
 
 /** The label of an effort level; anything unknown shows as the default, High. */
+/** " (about 256 tokens)" after a level's name in the thinking-length menu; nothing for Max. */
+private fun thinkingLevelSuffix(level: String): String {
+    val tokens = ReasoningEffort.thinkingBudgetTokens(level)
+    return if (tokens > 0) " " + tr("(up to about {0} tokens)", tokens) else " " + tr("(no limit)")
+}
+
 private fun effortLabel(level: String): String = when (level) {
     "low" -> tr("Low")
     "medium" -> tr("Medium")

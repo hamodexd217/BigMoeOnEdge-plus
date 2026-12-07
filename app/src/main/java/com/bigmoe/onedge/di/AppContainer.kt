@@ -15,6 +15,9 @@ import com.bigmoe.onedge.data.local.datastore.ChatComposerDataStore
 import com.bigmoe.onedge.data.repository.ArtifactRepository
 import com.bigmoe.onedge.data.repository.ChatRepository
 import com.bigmoe.onedge.tools.AndroidDeviceInfo
+import com.bigmoe.onedge.tools.ManageToolsTool
+import com.bigmoe.onedge.tools.SetChatTitleTool
+import com.bigmoe.onedge.tools.UiHelpTool
 import com.bigmoe.onedge.tools.ToolManager
 import com.bigmoe.onedge.tools.JavaScriptRunner
 import com.bigmoe.onedge.tools.WebViewJavaScriptRunner
@@ -119,6 +122,9 @@ class AppContainer(private val context: Context) {
             registerFileTools(this, workspace, artifactRepository)
             registerCodeTools(this, workspace, javaScriptRunner)
             registerUtilityTools(this, AndroidDeviceInfo(context.applicationContext))
+            registerTool(ManageToolsTool(this)) // Smart tool routing; only used when that switch is on
+            registerTool(SetChatTitleTool(this)) // hidden: the model names the chat
+            registerTool(UiHelpTool()) // hidden: the exact fields of a Native UI variant
         }
     }
 
@@ -187,7 +193,7 @@ class AppContainer(private val context: Context) {
             if (base.autoLoadLastModel && base.lastModelPath.isNotBlank() && File(base.lastModelPath).isFile) {
                 val s = autoSaveStore.settingsForModelPath(base.lastModelPath, base)
                 val projector = base.lastMmprojPath.takeIf { it.isNotBlank() && File(it).isFile }
-                val draftPath = if (s.spec == com.bigmoe.onedge.core.SpecSource.MTP && s.separateMtpDraftEnabled)
+                val draftPath = if (s.spec.usesDraftFile(s.separateMtpDraftEnabled))
                     modelManager.draftForModel(base.lastModelPath) else null
                 engineController.loadModel(base.lastModelPath, s.toLoadConfig(), projector, draftPath)
             }

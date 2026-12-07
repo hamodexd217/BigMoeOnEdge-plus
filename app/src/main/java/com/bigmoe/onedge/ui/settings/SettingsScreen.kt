@@ -208,6 +208,7 @@ private fun SettingsContent(
     var toolsExpanded by remember { mutableStateOf(false) }
     var searchExpanded by remember { mutableStateOf(false) }
     var workspaceExpanded by remember { mutableStateOf(false) }
+    var aboutExpanded by remember { mutableStateOf(false) }
     var editingPalette by remember { mutableStateOf<PaletteSpec?>(null) }
     var editingIsNew by remember { mutableStateOf(false) }
 
@@ -587,7 +588,7 @@ private fun SettingsContent(
                 Section(tr("Speculation and routing"))
                 ChoiceSetting(
                     tr("Guess ahead"),
-                    listOf(SpecSource.OFF to tr("Off"), SpecSource.MTP to tr("Model's own head (MTP)"), SpecSource.NGRAM to tr("Repeated text (n-gram)")),
+                    listOf(SpecSource.OFF to tr("Off"), SpecSource.MTP to tr("Model's own head (MTP)"), SpecSource.NGRAM to tr("Repeated text (n-gram)"), SpecSource.DSPARK to tr("Drafter model (DSpark)")),
                     settings.spec,
                     enabled = settings.routeAhead == 0 && !settings.rowStream
                 ) { viewModel.updateSpec(it) }
@@ -596,6 +597,9 @@ private fun SettingsContent(
                     ChoiceSetting(tr("Tokens guessed per pass"), Choices.DRAFT_MAX.map { it to it.toString() }, settings.draftMax) {
                         viewModel.updateDraftMax(it)
                     }
+                }
+                if (settings.spec == SpecSource.DSPARK) {
+                    Hint(tr("DSpark drafts with a separate drafter GGUF that you attach to the model on the Models page (it is required, and adds to memory use). Checking a block of tokens reads more of the model than one token does, so on a model streamed from storage it can be slower than plain decoding: in every request the engine times a few plain steps against a few drafted ones and stops drafting for that request when it is not faster; after two such requests in a row it stays off until the model is loaded again. Not combined with NPU prefill. Off by default."))
                 }
                 if (settings.spec == SpecSource.MTP) {
                     ChoiceSetting(
@@ -871,6 +875,11 @@ private fun SettingsContent(
                 tr("Lets the AI call the HTTP tools and MCP servers you add below. Each call can ask you first. Off by default. Also under the wrench button in the chat."),
                 settings.toolsExternalEnabled
             ) { viewModel.updateToolsExternalEnabled(it) }
+            SwitchRow(
+                tr("Smart tool routing"),
+                tr("Every tool starts off and the system prompt only has a short summary of each tool group. The AI turns on what it needs with manage_tools (it can only turn on tools you switched on), reads how the tool works, and turns it off when it is done. Shorter, unchanging prompt, so less to process and the cached prompt is reused. Needs at least two tools enabled; the first use of a tool costs one extra short round. The AI can also name the chat by itself. Off by default. Also in the tools menu in the chat."),
+                settings.toolRoutingEnabled
+            ) { viewModel.updateToolRoutingEnabled(it) }
             ExternalToolsSection(settings.externalToolsJson) { viewModel.updateExternalToolsJson(it) }
             Hint(tr("This setting uses native Android UI components only. It does not generate or execute HTML/CSS/JavaScript. Interactive Artifacts are a separate feature for standalone HTML, SVG or Mermaid previews."))
             ChoiceSetting(
@@ -990,6 +999,17 @@ private fun SettingsContent(
 
             // ------------------------------------------------------------ local API server (last, collapsed by default)
             ApiServerSection(settings = settings, readyInfo = readyInfo, viewModel = viewModel)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+
+        SettingsFoldout(
+            title = tr("About & updates"), subtitle = tr("Installed version and update check"), expanded = aboutExpanded,
+            onToggle = { aboutExpanded = !aboutExpanded }
+        )
+        androidx.compose.animation.AnimatedVisibility(visible = aboutExpanded, enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(), exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                UpdateSection(viewModel)
             }
         }
         Spacer(Modifier.height(8.dp))

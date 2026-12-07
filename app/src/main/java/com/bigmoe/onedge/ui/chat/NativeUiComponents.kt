@@ -52,6 +52,16 @@ data class NativeUiSlide(val title: String, val subtitle: String, val body: Stri
 data class NativeUiTimelineItem(val time: String, val title: String, val detail: String, val status: String)
 data class NativeUiSection(val title: String, val body: String)
 data class NativeUiBadge(val label: String, val tone: String)
+data class NativeUiTable(val columns: List<String>, val rows: List<List<String>>)
+data class NativeUiStep(val title: String, val detail: String, val done: Boolean)
+data class NativeUiCheckItem(val text: String, val done: Boolean)
+data class NativeUiQuiz(val question: String, val options: List<String>, val answer: Int, val explanation: String)
+data class NativeUiProsCons(val pros: List<String>, val cons: List<String>)
+data class NativeUiFaq(val question: String, val answer: String)
+data class NativeUiFact(val label: String, val value: String)
+data class NativeUiCallout(val tone: String, val title: String, val text: String)
+data class NativeUiRating(val label: String, val score: Double, val note: String)
+data class NativeUiBoardColumn(val title: String, val items: List<String>)
 
 data class NativeUiSpec(
     val title: String,
@@ -65,7 +75,18 @@ data class NativeUiSpec(
     val comparison: NativeUiComparison?,
     val slides: List<NativeUiSlide>,
     val timeline: List<NativeUiTimelineItem>,
-    val sections: List<NativeUiSection>
+    val sections: List<NativeUiSection>,
+    // 0.7.2 variants (tools/NativeUiGuide.kt describes each one to the model)
+    val table: NativeUiTable? = null,
+    val steps: List<NativeUiStep> = emptyList(),
+    val checklist: List<NativeUiCheckItem> = emptyList(),
+    val quiz: NativeUiQuiz? = null,
+    val proscons: NativeUiProsCons? = null,
+    val faq: List<NativeUiFaq> = emptyList(),
+    val facts: List<NativeUiFact> = emptyList(),
+    val callouts: List<NativeUiCallout> = emptyList(),
+    val ratings: List<NativeUiRating> = emptyList(),
+    val board: List<NativeUiBoardColumn> = emptyList()
 )
 
 object NativeUiParser {
@@ -73,7 +94,8 @@ object NativeUiParser {
     private fun clean(o: JSONObject, key: String, max: Int = 240): String = o.optString(key, "").trim().take(max)
     private fun array(root: JSONObject, name: String): JSONArray = root.optJSONArray(name) ?: JSONArray()
 
-    private val KNOWN_TYPES = setOf("dashboard", "cards", "comparison", "chart", "choices", "list", "slides", "timeline", "rich")
+    /** The variant names (tools/NativeUiGuide.kt), so the prompt and the parser can not drift apart. */
+    private val KNOWN_TYPES: Set<String> = com.bigmoe.onedge.tools.NativeUiVariants.IDS
 
     /** Fence languages that mean "this is a native UI block" (small models often misspell the tag). */
     private val UI_LANGUAGES = setOf("bmoe-ui", "bmoe_ui", "bmoeui", "native-ui", "native_ui", "nativeui")
@@ -239,6 +261,89 @@ object NativeUiParser {
                 .takeIf { it.title.isNotBlank() && it.body.isNotBlank() }
         }
 
+        fun strings(a: JSONArray?, max: Int, maxLen: Int): List<String> {
+            if (a == null) return emptyList()
+            return (0 until a.length()).take(max).mapNotNull { i ->
+                val v = when (val raw = a.opt(i)) {
+                    is String -> raw
+                    is JSONObject -> raw.optString("text").ifBlank { raw.optString("title") }
+                    null, JSONObject.NULL -> ""
+                    else -> raw.toString()
+                }.trim().take(maxLen)
+                v.takeIf { it.isNotBlank() }
+            }
+        }
+        val tableObject = root.optJSONObject("table") ?: if (root.optJSONArray("columns") != null) root else null
+        val table = tableObject?.let { o ->
+            val cols = strings(o.optJSONArray("columns") ?: o.optJSONArray("headers"), 6, 40)
+            val rowsJson = o.optJSONArray("rows") ?: JSONArray()
+            val rows = (0 until rowsJson.length()).take(20).mapNotNull { i ->
+                when (val r = rowsJson.opt(i)) {
+                    is JSONArray -> cols.indices.map { c -> r.optString(c, "").trim().take(100) }
+                    is JSONObject -> cols.map { c -> r.optString(c, "").trim().take(100) }
+                    else -> null
+                }?.takeIf { cells -> cells.any { it.isNotBlank() } }
+            }
+            NativeUiTable(cols, rows).takeIf { cols.isNotEmpty() && rows.isNotEmpty() }
+        }
+        val steps = (0 until array(root, "steps").length()).take(12).mapNotNull { i ->
+            when (val raw = array(root, "steps").opt(i)) {
+                is JSONObject -> NativeUiStep(clean(raw, "title", 100).ifBlank { clean(raw, "text", 100) }, clean(raw, "detail", 220), raw.optBoolean("done", false))
+                is String -> NativeUiStep(raw.trim().take(100), "", false)
+                else -> null
+            }?.takeIf { it.title.isNotBlank() }
+        }
+        val checklist = (0 until array(root, "checklist").length()).take(16).mapNotNull { i ->
+            when (val raw = array(root, "checklist").opt(i)) {
+                is JSONObject -> NativeUiCheckItem(clean(raw, "text", 140).ifBlank { clean(raw, "title", 140) }, raw.optBoolean("done", false))
+                is String -> NativeUiCheckItem(raw.trim().take(140), false)
+                else -> null
+            }?.takeIf { it.text.isNotBlank() }
+        }
+        val quiz = root.optJSONObject("quiz")?.let { o ->
+            val options = strings(o.optJSONArray("options"), 6, 120)
+            val answerRaw = o.opt("answer")
+            val answer = when (answerRaw) {
+                is Number -> answerRaw.toInt()
+                is String -> answerRaw.trim().let { a ->
+                    a.toIntOrNull() ?: options.indexOfFirst { it.equals(a, ignoreCase = true) }.takeIf { it >= 0 }
+                        ?: if (a.length == 1 && a[0].uppercaseChar() in 'A'..'F') a[0].uppercaseChar() - 'A' else -1
+                }
+                else -> -1
+            }
+            NativeUiQuiz(clean(o, "question", 240), options, if (answer in options.indices) answer else -1, clean(o, "explanation", 320))
+                .takeIf { it.question.isNotBlank() && it.options.size >= 2 }
+        }
+        val proscons = root.optJSONObject("proscons")?.let { o ->
+            NativeUiProsCons(strings(o.optJSONArray("pros"), 8, 120), strings(o.optJSONArray("cons"), 8, 120))
+                .takeIf { it.pros.isNotEmpty() || it.cons.isNotEmpty() }
+        }
+        val faq = (0 until array(root, "faq").length()).take(10).mapNotNull { i ->
+            val o = array(root, "faq").optJSONObject(i) ?: return@mapNotNull null
+            NativeUiFaq(clean(o, "q", 160).ifBlank { clean(o, "question", 160) }, clean(o, "a", 480).ifBlank { clean(o, "answer", 480) })
+                .takeIf { it.question.isNotBlank() && it.answer.isNotBlank() }
+        }
+        val facts = (0 until array(root, "facts").length()).take(16).mapNotNull { i ->
+            val o = array(root, "facts").optJSONObject(i) ?: return@mapNotNull null
+            NativeUiFact(clean(o, "label", 60), clean(o, "value", 160)).takeIf { it.label.isNotBlank() && it.value.isNotBlank() }
+        }
+        val callouts = (0 until array(root, "callouts").length()).take(8).mapNotNull { i ->
+            val o = array(root, "callouts").optJSONObject(i) ?: return@mapNotNull null
+            NativeUiCallout(clean(o, "tone", 16).lowercase(), clean(o, "title", 80), clean(o, "text", 320).ifBlank { clean(o, "body", 320) })
+                .takeIf { it.title.isNotBlank() || it.text.isNotBlank() }
+        }
+        val ratings = (0 until array(root, "ratings").length()).take(10).mapNotNull { i ->
+            val o = array(root, "ratings").optJSONObject(i) ?: return@mapNotNull null
+            val score = o.optDouble("score", Double.NaN)
+            if (clean(o, "label", 60).isBlank() || !score.isFinite()) null
+            else NativeUiRating(clean(o, "label", 60), score.coerceIn(0.0, 5.0), clean(o, "note", 120))
+        }
+        val board = (0 until array(root, "board").length()).take(5).mapNotNull { i ->
+            val o = array(root, "board").optJSONObject(i) ?: return@mapNotNull null
+            NativeUiBoardColumn(clean(o, "title", 40), strings(o.optJSONArray("items"), 8, 100))
+                .takeIf { it.title.isNotBlank() }
+        }
+
         // A missing title must not throw a good table away.
         val title = clean(root, "title", 100)
             .ifBlank { comparison?.title.orEmpty() }
@@ -251,13 +356,45 @@ object NativeUiParser {
         NativeUiSpec(
             title = title, description = clean(root, "description", 240),
             metrics = metrics, cards = cards, bars = bars, actions = actions, badges = badges,
-            lists = lists, comparison = comparison, slides = slides, timeline = timeline, sections = sections
+            lists = lists, comparison = comparison, slides = slides, timeline = timeline, sections = sections,
+            table = table, steps = steps, checklist = checklist, quiz = quiz, proscons = proscons, faq = faq,
+            facts = facts, callouts = callouts, ratings = ratings, board = board
         ).takeIf {
             it.title.isNotBlank() && (it.metrics.isNotEmpty() || it.cards.isNotEmpty() || it.bars.isNotEmpty() ||
                 it.actions.isNotEmpty() || it.badges.isNotEmpty() || it.lists.isNotEmpty() || it.comparison != null ||
-                it.slides.isNotEmpty() || it.timeline.isNotEmpty() || it.sections.isNotEmpty())
+                it.slides.isNotEmpty() || it.timeline.isNotEmpty() || it.sections.isNotEmpty() || it.table != null ||
+                it.steps.isNotEmpty() || it.checklist.isNotEmpty() || it.quiz != null || it.proscons != null ||
+                it.faq.isNotEmpty() || it.facts.isNotEmpty() || it.callouts.isNotEmpty() || it.ratings.isNotEmpty() ||
+                it.board.isNotEmpty())
         }
     }.getOrNull()
+
+    /**
+     * What a half-written block says so far, cut back to its last COMPLETE element: after a closed object or array, or at a
+     * comma (the value before it is finished). Whatever follows, a half-typed item or a half-typed string, is dropped, so
+     * the card grows by whole items as the model writes instead of showing words that are still changing.
+     */
+    internal fun truncateToComplete(source: String): String {
+        var inString = false
+        var escaped = false
+        var cut = -1
+        for (i in source.indices) {
+            val c = source[i]
+            if (inString) {
+                if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') inString = false
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                ',' -> cut = i
+                '}', ']' -> cut = i + 1
+            }
+        }
+        return if (cut < 0) "" else source.substring(0, cut)
+    }
+
+    /** The card as far as the model has written it (see [truncateToComplete]); null until at least one item is whole. */
+    fun parseStreaming(source: String): NativeUiSpec? = parse(truncateToComplete(source))
 }
 
 @Composable
@@ -280,12 +417,12 @@ fun NativeUiComponents(spec: NativeUiSpec, onAction: (String) -> Unit, modifier:
 
             if (spec.badges.isNotEmpty()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    spec.badges.forEach { badge -> NativeUiBadgePill(badge) }
+                    spec.badges.forEachIndexed { i, badge -> androidx.compose.runtime.key(i) { AppearIn { NativeUiBadgePill(badge) } } }
                 }
             }
             if (spec.metrics.isNotEmpty()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    spec.metrics.forEach { metric ->
+                    spec.metrics.forEachIndexed { metricIndex, metric -> androidx.compose.runtime.key(metricIndex) { AppearIn {
                         Surface(
                             modifier = Modifier.widthIn(min = 108.dp, max = 220.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -297,16 +434,26 @@ fun NativeUiComponents(spec: NativeUiSpec, onAction: (String) -> Unit, modifier:
                                 if (metric.detail.isNotBlank()) Text(metric.detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                    }
+                    } } }
                 }
             }
             if (spec.comparison != null) NativeUiComparisonView(spec.comparison)
+            if (spec.table != null) NativeUiTableView(spec.table)
+            if (spec.steps.isNotEmpty()) NativeUiStepsView(spec.steps)
+            if (spec.checklist.isNotEmpty()) NativeUiChecklistView(spec.checklist)
+            if (spec.quiz != null) NativeUiQuizView(spec.quiz)
+            if (spec.proscons != null) NativeUiProsConsView(spec.proscons)
+            if (spec.facts.isNotEmpty()) NativeUiFactsView(spec.facts)
+            if (spec.callouts.isNotEmpty()) NativeUiCalloutsView(spec.callouts)
+            if (spec.ratings.isNotEmpty()) NativeUiRatingsView(spec.ratings)
+            if (spec.board.isNotEmpty()) NativeUiBoardView(spec.board)
+            if (spec.faq.isNotEmpty()) NativeUiFaqView(spec.faq)
             if (spec.slides.isNotEmpty()) NativeUiSlides(spec.slides)
             if (spec.lists.isNotEmpty()) spec.lists.forEach { NativeUiListView(it) }
             if (spec.cards.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(tr("Options"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    spec.cards.forEachIndexed { index, card ->
+                    spec.cards.forEachIndexed { index, card -> androidx.compose.runtime.key(index) { AppearIn {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             color = if (selectedCard == index) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
@@ -322,7 +469,7 @@ fun NativeUiComponents(spec: NativeUiSpec, onAction: (String) -> Unit, modifier:
                                 if (selectedCard == index) Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                             }
                         }
-                    }
+                    } } }
                     val selected = spec.cards[selectedCard.coerceIn(spec.cards.indices)]
                     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(13.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -335,7 +482,7 @@ fun NativeUiComponents(spec: NativeUiSpec, onAction: (String) -> Unit, modifier:
             }
             if (spec.bars.isNotEmpty()) NativeUiProgressView(spec.bars)
             if (spec.timeline.isNotEmpty()) NativeUiTimelineView(spec.timeline)
-            if (spec.sections.isNotEmpty()) spec.sections.forEach { NativeUiExpandableSection(it) }
+            if (spec.sections.isNotEmpty()) spec.sections.forEachIndexed { i, section -> androidx.compose.runtime.key(i) { AppearIn { NativeUiExpandableSection(section) } } }
             if (spec.actions.isNotEmpty()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     spec.actions.forEachIndexed { index, action ->
@@ -380,13 +527,13 @@ private fun NativeUiComparisonView(comparison: NativeUiComparison) {
                 ComparisonCell(comparison.leftTitle, Modifier.width(132.dp), header = true)
                 ComparisonCell(comparison.rightTitle, Modifier.width(132.dp), header = true)
             }
-            comparison.rows.forEach { row ->
+            comparison.rows.forEachIndexed { rowIndex, row -> androidx.compose.runtime.key(rowIndex) { AppearIn {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     ComparisonCell(row.label, Modifier.width(104.dp), header = false, highlight = row.highlight)
                     ComparisonCell(row.left, Modifier.width(132.dp), header = false, highlight = row.highlight)
                     ComparisonCell(row.right, Modifier.width(132.dp), header = false, highlight = row.highlight)
                 }
-            }
+            } } }
         }
     }
 }
@@ -445,7 +592,7 @@ private fun NativeUiSlides(slides: List<NativeUiSlide>) {
 private fun NativeUiListView(list: NativeUiList) {
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         if (list.title.isNotBlank()) Text(list.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        list.items.forEachIndexed { index, item ->
+        list.items.forEachIndexed { index, item -> androidx.compose.runtime.key(index) { AppearIn {
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.Top) {
                 val marker = if (list.style == "ordered" || list.style == "numbered") "${index + 1}" else "•"
                 Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = CircleShape) {
@@ -458,7 +605,7 @@ private fun NativeUiListView(list: NativeUiList) {
                     if (item.detail.isNotBlank()) Text(item.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-        }
+        } } }
     }
 }
 
@@ -466,7 +613,7 @@ private fun NativeUiListView(list: NativeUiList) {
 private fun NativeUiProgressView(bars: List<NativeUiBar>) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(tr("Progress"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        bars.forEach { item ->
+        bars.forEachIndexed { barIndex, item -> androidx.compose.runtime.key(barIndex) { AppearIn {
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(item.label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
@@ -476,7 +623,7 @@ private fun NativeUiProgressView(bars: List<NativeUiBar>) {
                     Box(Modifier.fillMaxWidth((item.value / 100.0).toFloat()).height(9.dp).clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primary))
                 }
             }
-        }
+        } } }
         Text(tr("Values are supplied by the model; verify measurements before relying on them."), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -485,7 +632,7 @@ private fun NativeUiProgressView(bars: List<NativeUiBar>) {
 private fun NativeUiTimelineView(items: List<NativeUiTimelineItem>) {
     Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Text(tr("Timeline"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        items.forEachIndexed { index, item ->
+        items.forEachIndexed { index, item -> androidx.compose.runtime.key(index) { AppearIn {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Surface(color = if (item.status in setOf("done", "complete", "completed")) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer, shape = CircleShape) {
@@ -503,7 +650,7 @@ private fun NativeUiTimelineView(items: List<NativeUiTimelineItem>) {
                     if (item.detail.isNotBlank()) Text(item.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-        }
+        } } }
     }
 }
 

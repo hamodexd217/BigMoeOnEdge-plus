@@ -42,7 +42,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.text.KeyboardOptions
+import android.text.format.DateUtils
+import java.util.Calendar
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -79,9 +88,6 @@ import com.bigmoe.onedge.ui.history.HistoryViewModel
 import com.bigmoe.onedge.data.local.datastore.AppVisualStyle
 import com.bigmoe.onedge.ui.theme.AppTheme
 import com.bigmoe.onedge.ui.theme.appSurfaceModifier
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import com.bigmoe.onedge.i18n.tr
 
 /** Persistent tablet-side history panel; it deliberately uses the same HistoryViewModel as HomeScreen. */
@@ -96,8 +102,23 @@ fun ChatHistoryPanel(
     /** True inside ModalDrawerSheet, which already supplies the container, shape and system-bar insets. */
     embedded: Boolean = false
 ) {
-    val sessions by viewModel.sessionsState.collectAsState()
+    val allSessions by viewModel.sessionsState.collectAsState()
     val generation by viewModel.generationState.collectAsState()
+    // The search and the filter of the list. Saved with the screen state, so they survive a rotation or the pane sliding away.
+    var query by rememberSaveable { mutableStateOf("") }
+    var sortName by rememberSaveable { mutableStateOf(ChatSort.NEWEST.name) }
+    var rangeName by rememberSaveable { mutableStateOf(ChatRange.ALL.name) }
+    var filterMenu by remember { mutableStateOf(false) }
+    val sort = ChatListFilter.sortOf(sortName)
+    val range = ChatListFilter.rangeOf(rangeName)
+    val sessions = remember(allSessions, query, sort, range) {
+        val now = System.currentTimeMillis()
+        val midnight = Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        ChatListFilter.apply(allSessions, query, sort, range, now, midnight)
+    }
     var renaming by remember { mutableStateOf<ChatSessionDomainModel?>(null) }
     var deleting by remember { mutableStateOf<ChatSessionDomainModel?>(null) }
 
@@ -210,7 +231,63 @@ fun ChatHistoryPanel(
                 }
             }
             Spacer(Modifier.height(10.dp))
-            if (sessions.isEmpty()) {
+            if (allSessions.isNotEmpty()) {
+                // Search chats + filter, as in the tablet layout of the Claude app.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        shape = RoundedCornerShape(24.dp),
+                        placeholder = { Text(tr("Search chats")) },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) {
+                                IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, contentDescription = tr("Clear search")) }
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search)
+                    )
+                    Box {
+                        IconButton(onClick = { filterMenu = true }) {
+                            Icon(
+                                Icons.Default.FilterList,
+                                contentDescription = tr("Filter chats"),
+                                tint = if (sort != ChatSort.NEWEST || range != ChatRange.ALL) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        DropdownMenu(expanded = filterMenu, onDismissRequest = { filterMenu = false }) {
+                            Text(tr("Sort by"), Modifier.padding(horizontal = 16.dp, vertical = 6.dp), style = MaterialTheme.typography.labelLarge)
+                            listOf(
+                                ChatSort.NEWEST to tr("Newest first"),
+                                ChatSort.OLDEST to tr("Oldest first"),
+                                ChatSort.TITLE to tr("Title A\u2013Z")
+                            ).forEach { (value, label) ->
+                                DropdownMenuItem(
+                                    text = { Text((if (sort == value) "\u2713 " else "    ") + label) },
+                                    onClick = { sortName = value.name; filterMenu = false }
+                                )
+                            }
+                            Text(tr("Show"), Modifier.padding(horizontal = 16.dp, vertical = 6.dp), style = MaterialTheme.typography.labelLarge)
+                            listOf(
+                                ChatRange.ALL to tr("Any time"),
+                                ChatRange.TODAY to tr("Today"),
+                                ChatRange.WEEK to tr("Last 7 days"),
+                                ChatRange.MONTH to tr("Last 30 days")
+                            ).forEach { (value, label) ->
+                                DropdownMenuItem(
+                                    text = { Text((if (range == value) "\u2713 " else "    ") + label) },
+                                    onClick = { rangeName = value.name; filterMenu = false }
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (allSessions.isEmpty()) {
                 Column(
                     Modifier.fillMaxWidth().weight(1f),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -223,10 +300,17 @@ fun ChatHistoryPanel(
                         color = MaterialTheme.colorScheme.secondary
                     )
                 }
+            } else if (sessions.isEmpty()) {
+                Column(Modifier.fillMaxWidth().weight(1f).padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(tr("No chats match."), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { query = ""; sortName = ChatSort.NEWEST.name; rangeName = ChatRange.ALL.name }) {
+                        Text(tr("Clear search and filter"))
+                    }
+                }
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     items(sessions, key = { it.id }) { session ->
                         PanelSessionRow(
@@ -366,8 +450,12 @@ private fun PanelSessionRow(
     onExport: () -> Unit
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    // Compact like the Claude app's list: the time for today, the day and month for anything older. Locale-aware, no pattern to translate.
     val date = remember(session.updatedAt) {
-        SimpleDateFormat(tr("MMM d, HH:mm"), Locale.getDefault()).format(Date(session.updatedAt))
+        val flags = if (DateUtils.isToday(session.updatedAt)) DateUtils.FORMAT_SHOW_TIME
+        else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_NO_YEAR
+        DateUtils.formatDateTime(context, session.updatedAt, flags)
     }
     val rowShape = RoundedCornerShape(14.dp)
     val rowStyled = AppTheme.visualStyle != AppVisualStyle.SOLID
@@ -384,18 +472,18 @@ private fun PanelSessionRow(
         )
     ) {
         Row(
-            Modifier.padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 10.dp),
+            Modifier.padding(start = 12.dp, top = 2.dp, end = 0.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    session.title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleSmall
-                )
-                Text(date, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-            }
+            Text(
+                session.title,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(date, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary, textAlign = TextAlign.End)
             Box {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isGenerating) {

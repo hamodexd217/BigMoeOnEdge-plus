@@ -489,6 +489,10 @@ Java_com_bigmoe_onedge_core_EngineNativeBridge_nativeLoadModel(
         const int ngram_max = std::clamp<int>(iv[I_NGRAM_MAX_MATCH], 1, bmoe::SpecConfig::ngram_match_limit);
         cfg.spec.ngram_max_match = ngram_max;
         cfg.spec.ngram_min_match = std::clamp<int>(iv[I_NGRAM_MIN_MATCH], 1, ngram_max);
+    } else if (iv[I_SPEC_SOURCE] == 3) {
+        // DSpark block drafter; its GGUF arrives through draft_path (cfg.spec.mtp_head). Session::open refuses it without one.
+        cfg.spec.source = bmoe::DraftSource::dspark;
+        cfg.spec.draft_max = std::clamp<int>(iv[I_DRAFT_MAX], 1, bmoe::SpecConfig::draft_max_limit);
     }
 #ifdef BMOE_HAVE_HEXAGON
     // With speculation the CPU decode graph is 1 + draft_max positions wide, not one token. Every device

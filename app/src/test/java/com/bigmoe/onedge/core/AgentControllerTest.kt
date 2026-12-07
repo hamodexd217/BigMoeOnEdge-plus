@@ -324,8 +324,9 @@ class AgentControllerTest {
         assertEquals("Base", AgentController.buildSystemPrompt(s, true, ""))
         val interactive = AgentController.buildSystemPrompt(s.copy(interactiveUiEnabled = true), false)
         assertTrue(interactive.contains("bmoe-ui"))
-        assertTrue(interactive.contains("native Jetpack Compose"))
-        assertTrue(interactive.contains("never use HTML"))
+        assertTrue(interactive.contains("Variants: "))
+        assertTrue(interactive.contains("call ui_help"))
+        assertTrue(interactive.contains("Never use HTML"))
         assertEquals("Base", AgentController.buildSystemPrompt(s.copy(interactiveUiEnabled = false), false))
     }
 

@@ -168,7 +168,7 @@ class ModelManager(
                 throw IOException("Draft path is not a readable GGUF file: $draftPath")
             if (!hasGgufMagic(draft)) throw IOException("The selected draft does not have a GGUF header.")
             if (isLaterShard(draft.name)) throw IOException("Select a complete draft GGUF, not a later split shard.")
-            if (!isDraftName(draft.name)) throw IOException("Name the sidecar with an MTP marker (for example mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf) so it is not mistaken for a target model.")
+            if (!isDraftName(draft.name)) throw IOException("Name the sidecar with an MTP or DSpark marker (for example mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf or dspark-Inkling-2-Mini-drafter.gguf) so it is not mistaken for a target model.")
             splitSetIssue(draft)?.let { throw IOException(it) }
             props.setProperty(key, encodePath(draft.path))
         }
@@ -1141,7 +1141,8 @@ class ModelManager(
 
         fun isDraftName(fileName: String): Boolean {
             val n = fileName.lowercase()
-            return n.startsWith("mtp-") || n.startsWith("mtp_") || n.contains("-mtp-") || n.contains("_mtp_") || n.contains("-shared-mtp")
+            return n.startsWith("mtp-") || n.startsWith("mtp_") || n.contains("-mtp-") || n.contains("_mtp_") || n.contains("-shared-mtp") ||
+                n.contains("dspark") // a DSpark drafter is a draft file as well, not a target model
         }
 
         fun isProjectorName(fileName: String): Boolean = fileName.contains("mmproj", ignoreCase = true) && fileName.endsWith(".gguf", ignoreCase = true)

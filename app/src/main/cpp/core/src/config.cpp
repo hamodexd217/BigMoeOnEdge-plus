@@ -149,8 +149,10 @@ ValidationResult validate(const RunConfig & cfg) {
     // sampling chain the accepted prefix would depend on which draws happened to agree, which is a
     // different distribution from the one the caller asked for. Rejected rather than silently
     // ignored: a caller who asked for both was promised something the engine cannot give.
-    if (!cfg.spec.mtp_head.empty() && !cfg.spec.is_mtp())
-        return fail("{mtp-head} is the head MTP drafts use: it needs {spec=mtp}");
+    if (!cfg.spec.mtp_head.empty() && !cfg.spec.is_mtp() && !cfg.spec.is_dspark())
+        return fail("{mtp-head} is the draft file MTP or DSpark use: it needs {spec=mtp} or {spec=dspark}");
+    if (cfg.spec.is_dspark() && cfg.spec.mtp_head.empty())
+        return fail("{spec=dspark} drafts with a drafter model of its own: it needs the drafter GGUF ({mtp-head})");
     if (cfg.spec.enabled() && cfg.sampling.temp > 0.0f) {
         return fail("{spec} needs greedy decoding ({temp} at 0): a draft is checked against the single most likely "
                     "token, which is only the answer when nothing is sampled.");

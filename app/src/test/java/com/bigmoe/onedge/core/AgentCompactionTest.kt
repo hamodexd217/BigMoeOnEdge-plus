@@ -110,13 +110,80 @@ class AgentCompactionTest {
     }
 
     @Test
-    fun aFailedSummaryDoesNotStopTheTurn() = runTest {
+    fun aFailedSummaryDoesNotStopTheTurnAndTheAppWritesItsOwnNotes() = runTest {
         val e = env(this)
         e.fake.script.add(ScriptedTurn(ok = false, error = "boom"))
         e.fake.script.add(ScriptedTurn(tokens = listOf("still answered")))
         val events = e.agent.runAgentLoop(AgentRequest("s1", longHistory(), "next", EngineSettings()), e.sink).toList()
-        assertEquals(listOf(MessageRole.ASSISTANT), e.sink.saved.map { it.role })
+        assertEquals(listOf(MessageRole.SUMMARY, MessageRole.ASSISTANT), e.sink.saved.map { it.role })
+        assertTrue(Compaction.decode(e.sink.saved[0].content)!!.text.startsWith("Automatic notes"))
+        assertTrue(e.fake.calls[1].system.contains("Automatic notes"))
         assertEquals("still answered", events.filterIsInstance<AgentEvent.Text>().joinToString("") { it.delta })
-        assertEquals(0, events.filterIsInstance<AgentEvent.Compacted>().single().messages)
+        assertTrue(events.filterIsInstance<AgentEvent.Compacted>().single().messages > 0)
+    }
+
+    @Test
+    fun aSummaryThatPlaysTheInstructionBackIsReplacedByTheAppsOwnNotes() = runTest {
+        val e = env(this)
+        e.fake.script.add(ScriptedTurn(tokens = listOf("The user requested a faithful, compact summary of the conversation for continuation by another assistant. ", "The assistant must not answer or continue the conversation itself.")))
+        e.fake.script.add(ScriptedTurn(tokens = listOf("ok")))
+        e.agent.runAgentLoop(AgentRequest("s1", longHistory(), "next", EngineSettings()), e.sink).toList()
+        val stored = Compaction.decode(e.sink.saved[0].content)!!.text
+        assertTrue(stored, stored.startsWith("Automatic notes"))
+        assertFalse(stored.contains("must not answer or continue"))
+    }
+
+    @Test
+    fun theOldMessagesGoIntoTheSummarizersPromptNotItsHistory() = runTest {
+        // Regression (device, n_ctx 2000): as history they were dropped whole by the planner and the model summarized the instruction.
+        val e = env(this)
+        e.fake.script.add(ScriptedTurn(tokens = summaryTokens))
+        e.fake.script.add(ScriptedTurn(tokens = listOf("done")))
+        e.agent.runAgentLoop(AgentRequest("s1", longHistory(), "next question", EngineSettings()), e.sink).toList()
+        val call = e.fake.calls[0]
+        assertTrue("history must be empty", call.history.isEmpty())
+        assertTrue(call.prompt.startsWith("<conversation>\nUser: q1 "))
+        assertTrue(call.prompt.contains("Summarize the conversation above"))
+        assertFalse("thinking is off for the summary", call.think)
+    }
+
+    @Test
+    fun aLongAnswerThatFilledTheContextIsFoldedRightAfterItNotOnTheNextMessage() = runTest {
+        // The device case: one answer filled a 2,000-token context; the summary used to start only when the user said "continue".
+        val e = env(this)
+        val answerEnd = "oscillator.stop(ctx.currentTime"
+        e.fake.script.add(ScriptedTurn(tokens = listOf("here is the game ", "x".repeat(2000), answerEnd), stats = GenerationStats(nGenerated = 900, nPast = 3900)))
+        e.fake.script.add(ScriptedTurn(tokens = listOf("The user wants a game with sound; the reply stopped inside the audio code.")))
+        val events = e.agent.runAgentLoop(AgentRequest("s1", emptyList(), "code a random game with great sound", EngineSettings()), e.sink).toList()
+
+        assertEquals("one answer, one summary", 2, e.fake.calls.size)
+        assertEquals(Compaction.SUMMARIZER_SYSTEM, e.fake.calls[1].system)
+        assertTrue(e.fake.calls[1].prompt.contains("User: code a random game with great sound"))
+        assertTrue(e.fake.calls[1].prompt.contains("Assistant: here is the game"))
+        assertEquals(listOf(MessageRole.ASSISTANT, MessageRole.SUMMARY), e.sink.saved.map { it.role })
+        val stored = Compaction.decode(e.sink.saved[1].content)!!
+        assertEquals("the summary covers the assistant message just saved", "id1", stored.uptoId)
+        assertTrue(stored.text.contains("The user wants a game"))
+        assertTrue("the exact end of the reply is kept for \"continue\"", stored.text.endsWith(answerEnd))
+        val order = events.map { it::class.simpleName }
+        assertTrue(order.indexOf("Compacting") > order.indexOf("MessageSaved"))
+        assertEquals("Done", order.last())
+    }
+
+    @Test
+    fun noPostTurnCompactionWhenTheContextHasRoom() = runTest {
+        val e = env(this)
+        e.fake.script.add(ScriptedTurn(tokens = listOf("short answer"), stats = GenerationStats(nGenerated = 5, nPast = 300)))
+        e.agent.runAgentLoop(AgentRequest("s1", emptyList(), "hi", EngineSettings()), e.sink).toList()
+        assertEquals(1, e.fake.calls.size)
+        assertEquals(listOf(MessageRole.ASSISTANT), e.sink.saved.map { it.role })
+    }
+
+    @Test
+    fun noPostTurnCompactionWhenTheSettingIsOff() = runTest {
+        val e = env(this)
+        e.fake.script.add(ScriptedTurn(tokens = listOf("x".repeat(3000)), stats = GenerationStats(nGenerated = 900, nPast = 3900)))
+        e.agent.runAgentLoop(AgentRequest("s1", emptyList(), "hi", EngineSettings(autoCompactEnabled = false)), e.sink).toList()
+        assertEquals(1, e.fake.calls.size)
     }
 }

@@ -9,6 +9,10 @@ import com.bigmoe.onedge.parser.StreamOutputParser
 import com.bigmoe.onedge.parser.ToolCallParseResult
 import com.bigmoe.onedge.parser.ToolProtocol
 import com.bigmoe.onedge.tools.CODE_TOOL_NAMES
+import com.bigmoe.onedge.tools.MANAGE_TOOLS_NAME
+import com.bigmoe.onedge.tools.SET_CHAT_TITLE_NAME
+import com.bigmoe.onedge.tools.UI_HELP_NAME
+import com.bigmoe.onedge.tools.NativeUiVariants
 import com.bigmoe.onedge.tools.FILE_TOOL_NAMES
 import com.bigmoe.onedge.tools.ToolContext
 import com.bigmoe.onedge.tools.ToolManager
@@ -65,6 +69,9 @@ data class NewMessage(
 /** Persists a message and returns its id. */
 fun interface MessageSink {
     suspend fun save(message: NewMessage): String
+
+    /** Renames the chat (the hidden set_chat_title tool). A sink that cannot rename keeps this no-op. */
+    suspend fun renameSession(title: String) {}
 }
 
 sealed interface AgentEvent {
@@ -107,6 +114,9 @@ class AgentController(
     @Volatile
     private var stopRequested = false
 
+    /** Smart tool routing: per chat, which tools the model has turned on (kept while the app runs; see ToolManager.routingState). */
+    private val routingStates = HashMap<String, MutableSet<String>>()
+
     /**
      * Stop button. Interrupts a running generation (the engine then rolls the turn back and the loop
      * ends with a cancelled result) and also ends the tool loop when pressed while a tool is running,
@@ -127,7 +137,21 @@ class AgentController(
         val searchOn = settings.isWebSearchEnabled && toolManager.getTool("web_search") != null
         val alwaysSearch = searchOn && settings.webSearchMode == WebSearchMode.ALWAYS
         toolManager.syncExternalTools(settings.externalToolsJson)
-        val enabledNames = enabledToolNames(settings, toolManager.toolNames(), toolManager.externalToolNames())
+        val switchedOn = enabledToolNames(settings, toolManager.toolNames(), toolManager.externalToolNames())
+        // Smart tool routing: with the switch on, at least two tools enabled and load_tools registered, the system prompt
+        // lists tool names only and the model loads descriptions through load_tools (docs/tool-routing.md).
+        val routing = useToolRouting(settings, switchedOn, toolManager.getTool(MANAGE_TOOLS_NAME) != null)
+        // Hidden tools: always allowed, in no switch group. The model may name the chat whenever any tool is in play.
+        val hiddenOn: Set<String> = buildSet {
+            if (switchedOn.isNotEmpty() && toolManager.getTool(SET_CHAT_TITLE_NAME) != null) add(SET_CHAT_TITLE_NAME)
+            // Native UI cards: the model reads a variant's exact fields with ui_help (the system prompt only has the index).
+            if (settings.interactiveUiEnabled && toolManager.getTool(UI_HELP_NAME) != null) add(UI_HELP_NAME)
+        }
+        val enabledNames = (if (routing) switchedOn + MANAGE_TOOLS_NAME else switchedOn) + hiddenOn
+        toolManager.routingAvailable = switchedOn
+        // Which tools are ON lives per chat (the model turns them on and off itself); null = routing off, nothing gated.
+        toolManager.routingState = if (routing) routingStates.getOrPut(request.sessionId) { LinkedHashSet() } else null
+        toolManager.chatTitleHandler = { title -> sink.renameSession(title); true }
         val toolsEnabled = enabledNames.isNotEmpty()
         (toolManager.getTool("web_search") as? WebSearchTool)?.let {
             it.braveApiKey = settings.braveApiKey
@@ -139,7 +163,7 @@ class AgentController(
             it.searxngInstanceUrl = settings.searxngUrl
         }
         toolManager.maxResultChars = settings.toolResultChars
-        val toolPrompt = toolManager.getToolsDescriptionPrompt(enabledNames)
+        val toolPrompt = if (routing) toolManager.getToolsRoutingPrompt(switchedOn, hiddenOn) else toolManager.getToolsDescriptionPrompt(enabledNames)
         // Automatic compaction: an earlier summary replaces the messages it covers (they stay in the database).
         val resolved = Compaction.resolve(request.history)
         var summary = resolved.summary
@@ -162,35 +186,57 @@ class AgentController(
         // Tokens the engine held after the previous round (0 = unknown); the chat's last figure until a round finishes.
         var knownPast = request.contextUsedHint
         var compactionFailed = false
+        // Stored id of the message `prompt` came from: empty for the user's own message of this turn (saved by the caller),
+        // the TOOL message's id after a tool round.
+        var promptMessageId = ""
+
+        // Messages the turn that is running added (the prompt, the answers, tool results), in step with the turns after the
+        // stored history. Only the post-turn compaction may fold them: the turn is over then, mid-turn they stay word for word.
+        val inTurnRoles = ArrayList<MessageRole>()
+        val inTurnIds = ArrayList<String>()
 
         /**
-         * Folds the oldest stored messages into a summary when the next round would pass the configured share of the
-         * context. One hidden generation by the loaded model; the summary is saved as a SUMMARY message. A failure
-         * (no usable answer) is not an error: this turn goes on and the engine's own trimming applies as before.
+         * Folds the oldest messages into a summary when the next round would pass the configured share of the context, or,
+         * with [afterTurn], when the turn that just ended left the context past it (that is when a long answer has filled
+         * a small context: waiting for the next message made the user's "continue" start with a summary). One hidden
+         * generation by the loaded model; the summary is saved as a SUMMARY message. When the model's summary is missing
+         * or unusable, the app writes a plain one itself (Compaction.fallbackSummary) so the engine never has to drop the
+         * old messages on its own; a stopped compaction does nothing.
          */
-        suspend fun compactIfNeeded() {
+        suspend fun compactIfNeeded(afterTurn: Boolean = false) {
             if (!settings.autoCompactEnabled || compactionFailed || stopRequested) return
             val nCtx = (engineController.state.value as? EngineState.Ready)?.info?.nCtx ?: return
-            val used = if (knownPast > 0) knownPast + ContextPlanner.estimateTokens(prompt) + 16
-            else Compaction.promptTokens(system, turns, prompt)
+            val pending = if (afterTurn) "" else prompt
+            val used = if (knownPast > 0) knownPast + ContextPlanner.estimateTokens(pending) + 16
+            else Compaction.promptTokens(system, turns, pending)
             if (!Compaction.needed(used, nCtx, settings.autoCompactThresholdPct)) return
-            val cut = Compaction.splitIndex(turns, historyRoles, nCtx)
+            val roles = if (afterTurn) historyRoles + inTurnRoles else historyRoles
+            val ids = if (afterTurn) historyIds + inTurnIds else historyIds
+            var cut = Compaction.splitIndex(turns, roles, nCtx)
+            // The summary names the last message it covers; the user's own message of this turn has no id here.
+            while (cut > 0 && ids[cut - 1].isEmpty()) cut--
             if (!Compaction.worthFolding(turns, cut)) return
             emit(AgentEvent.Compacting)
-            val text = summarize(turns.subList(0, cut).toList(), summary, nCtx, request.sessionId)
-            if (text == null) {
+            val head = turns.subList(0, cut).toList()
+            val outcome = summarize(head, summary, nCtx, request.sessionId)
+            if (outcome.cancelled || stopRequested) {
                 compactionFailed = true
                 emit(AgentEvent.Compacted(0, 0))
                 return
             }
-            val id = sink.save(NewMessage(MessageRole.SUMMARY, Compaction.encode(historyIds[cut - 1], text)))
+            var text = outcome.text ?: Compaction.fallbackSummary(head, summary, nCtx)
+            // Nothing is kept word for word after the cut: give the model the exact end of the last reply too.
+            if (outcome.text != null && cut == turns.size) text = Compaction.withLastReplyTail(text, head, nCtx)
+            val id = sink.save(NewMessage(MessageRole.SUMMARY, Compaction.encode(ids[cut - 1], text)))
             emit(AgentEvent.MessageSaved(id, MessageRole.SUMMARY))
-            turns.subList(0, cut).clear()
-            historyRoles.subList(0, cut).clear()
-            historyIds.subList(0, cut).clear()
-            summary = text
-            system = buildSystemPrompt(settings, toolsEnabled, toolPrompt, alwaysSearch, summary)
-            knownPast = 0 // the engine will read the shortened conversation again; its old figure no longer applies
+            if (!afterTurn) {
+                turns.subList(0, cut).clear()
+                historyRoles.subList(0, cut).clear()
+                historyIds.subList(0, cut).clear()
+                summary = text
+                system = buildSystemPrompt(settings, toolsEnabled, toolPrompt, alwaysSearch, summary)
+                knownPast = 0 // the engine will read the shortened conversation again; its old figure no longer applies
+            }
             emit(AgentEvent.Compacted(cut, ContextPlanner.estimateTokens(text)))
         }
 
@@ -247,7 +293,7 @@ class AgentController(
                 return@flow
             }
             val expectedKey = ContextPlanner.stateKey(request.sessionId, lastEngineMsgId, system)
-            val parser = StreamOutputParser()
+            var parser = StreamOutputParser()
             val rawAnswer = StringBuilder()
             val reasoning = StringBuilder()
             var finished: EngineEvent.Finished? = null
@@ -263,55 +309,85 @@ class AgentController(
                 }
             }
 
-            emit(AgentEvent.GenerationStarted)
-            engineController.generate(
-                GenerationRequest(
-                    system = system,
-                    history = turns.toList(),
-                    prompt = prompt,
-                    expectedKey = expectedKey,
-                    maxTokens = settings.maxTokens,
-                    // After a tool result the model usually just has to use it: reasoning again costs minutes at
-                    // decode speed, so it only happens when the user asked for it.
-                    think = settings.thinkingEnabled && (engineRound == 0 || settings.thinkAfterTools),
-                    images = if (engineRound == 0) request.images else emptyList(),
-                    reasoningEffort = settings.reasoningEffort,
-                    sampling = SamplingOverride(
-                        temperature = if (settings.spec != SpecSource.OFF) 0f else settings.temperature,
-                        topP = settings.topP,
-                        topK = settings.topK,
-                        seed = settings.seed,
-                        minP = settings.minP,
-                        // Guess ahead verifies against the greedy argmax, so the penalties are off while it is on.
-                        repeatPenalty = if (settings.spec != SpecSource.OFF) 1f else settings.repeatPenalty,
-                        repeatLastN = settings.repeatLastN,
-                        frequencyPenalty = if (settings.spec != SpecSource.OFF) 0f else settings.frequencyPenalty,
-                        presencePenalty = if (settings.spec != SpecSource.OFF) 0f else settings.presencePenalty
+            // After a tool result the model usually just has to use it: reasoning again costs minutes at decode speed, so
+            // it only happens when the user asked for it.
+            val thinkOn = settings.thinkingEnabled && (engineRound == 0 || settings.thinkAfterTools)
+            // Thinking length (the five levels in the input bar) for models whose template cannot take an effort: a cap on the
+            // reasoning, enforced here. Models that read an effort get their level through the template instead, and a model
+            // that cannot switch thinking off cannot be asked to stop it.
+            val thinkControl = (engineController.state.value as? EngineState.Ready)?.info?.thinkControl
+            val budgetChars = if (thinkOn && thinkControl != "effort" && thinkControl != "none") ReasoningEffort.thinkingBudgetChars(settings.thinkingLevel) else 0
+            var budgetHit = false
+            var reasoningChars = 0
+
+            suspend fun runGeneration(think: Boolean, promptText: String, images: List<ImageData>) {
+                emit(AgentEvent.GenerationStarted)
+                engineController.generate(
+                    GenerationRequest(
+                        system = system,
+                        history = turns.toList(),
+                        prompt = promptText,
+                        expectedKey = expectedKey,
+                        maxTokens = settings.maxTokens,
+                        think = think,
+                        images = images,
+                        reasoningEffort = settings.reasoningEffort,
+                        sampling = SamplingOverride(
+                            temperature = if (settings.spec != SpecSource.OFF) 0f else settings.temperature,
+                            topP = settings.topP,
+                            topK = settings.topK,
+                            seed = settings.seed,
+                            minP = settings.minP,
+                            // Guess ahead verifies against the greedy argmax, so the penalties are off while it is on.
+                            repeatPenalty = if (settings.spec != SpecSource.OFF) 1f else settings.repeatPenalty,
+                            repeatLastN = settings.repeatLastN,
+                            frequencyPenalty = if (settings.spec != SpecSource.OFF) 0f else settings.frequencyPenalty,
+                            presencePenalty = if (settings.spec != SpecSource.OFF) 0f else settings.presencePenalty
+                        )
                     )
-                )
-            ).collect { ev ->
-                when (ev) {
-                    is EngineEvent.Progress -> {
-                        // Progress is informational, unlike answer deltas. Emitting it for every token adds
-                        // cross-coroutine/channel work and UI bookkeeping to a CPU-bound decode. Text still streams
-                        // token-by-token; refresh the counter every 8 tokens and always send the final exact total.
-                        val total = generatedTotal + ev.generatedTokens
-                        if (total % PROGRESS_TOKEN_INTERVAL == 0) {
-                            emit(AgentEvent.GenerationProgress(total))
+                ).collect { ev ->
+                    when (ev) {
+                        is EngineEvent.Progress -> {
+                            // Progress is informational, unlike answer deltas. Emitting it for every token adds
+                            // cross-coroutine/channel work and UI bookkeeping to a CPU-bound decode. Text still streams
+                            // token-by-token; refresh the counter every 8 tokens and always send the final exact total.
+                            val total = generatedTotal + ev.generatedTokens
+                            if (total % PROGRESS_TOKEN_INTERVAL == 0) {
+                                emit(AgentEvent.GenerationProgress(total))
+                            }
                         }
+                        is EngineEvent.Answer -> {
+                            if (thinkStartedAt != 0L && thinkingMs == null) thinkingMs = System.currentTimeMillis() - thinkStartedAt
+                            rawAnswer.append(ev.delta)
+                            show(parser.processToken(ev.delta))
+                        }
+                        is EngineEvent.Reasoning -> {
+                            if (thinkStartedAt == 0L) thinkStartedAt = System.currentTimeMillis()
+                            reasoning.append(ev.delta)
+                            reasoningChars += ev.delta.length
+                            emit(AgentEvent.Reasoning(ev.delta))
+                            if (budgetChars > 0 && !budgetHit && reasoningChars > budgetChars) {
+                                budgetHit = true
+                                engineController.stopGeneration() // not requestStop(): this is not the user's stop
+                            }
+                        }
+                        is EngineEvent.Finished -> finished = ev
                     }
-                    is EngineEvent.Answer -> {
-                        if (thinkStartedAt != 0L && thinkingMs == null) thinkingMs = System.currentTimeMillis() - thinkStartedAt
-                        rawAnswer.append(ev.delta)
-                        show(parser.processToken(ev.delta))
-                    }
-                    is EngineEvent.Reasoning -> {
-                        if (thinkStartedAt == 0L) thinkStartedAt = System.currentTimeMillis()
-                        reasoning.append(ev.delta)
-                        emit(AgentEvent.Reasoning(ev.delta))
-                    }
-                    is EngineEvent.Finished -> finished = ev
                 }
+            }
+
+            runGeneration(thinkOn, prompt, if (engineRound == 0) request.images else emptyList())
+            // The cap stopped the reasoning (the engine rolled the turn back): answer with thinking off, handing the end of the
+            // reasoning back so that work is not lost. The user pressing Stop is not a cap and is handled below as before.
+            var thinkingCut = false
+            if (budgetHit && !stopRequested && finished?.cancelled == true) {
+                thinkingCut = true
+                if (thinkStartedAt != 0L && thinkingMs == null) thinkingMs = System.currentTimeMillis() - thinkStartedAt
+                emit(AgentEvent.Notice(NOTE_THINKING_CUT))
+                parser = StreamOutputParser()
+                rawAnswer.setLength(0)
+                finished = null
+                runGeneration(false, prompt + ReasoningEffort.cutNote(reasoning.toString()), emptyList())
             }
             show(parser.flush())
             if (thinkStartedAt != 0L && thinkingMs == null) thinkingMs = System.currentTimeMillis() - thinkStartedAt
@@ -361,7 +437,8 @@ class AgentController(
             emit(AgentEvent.MessageSaved(assistantId, MessageRole.ASSISTANT))
             // The engine now holds exactly: ... + this prompt + this answer. After a turn with pictures it does
             // not (its KV holds image positions), so the next turn must re-send the history as text.
-            if (engineRound == 0 && request.images.isNotEmpty()) {
+            if ((engineRound == 0 && request.images.isNotEmpty()) || thinkingCut) {
+                // The engine holds the prompt with the cut reasoning added (or picture positions), not the saved text.
                 engineController.invalidateState()
             } else {
                 engineController.commitState(ContextPlanner.stateKey(request.sessionId, assistantId, system))
@@ -370,9 +447,16 @@ class AgentController(
             lastEngineMsgId = assistantId
             turns.add(ChatTurn(ChatTurn.USER, prompt))
             turns.add(ChatTurn(ChatTurn.ASSISTANT, content))
+            inTurnRoles.add(if (engineRound == 1) MessageRole.USER else MessageRole.TOOL) // engineRound was just raised
+            inTurnIds.add(promptMessageId)
+            inTurnRoles.add(MessageRole.ASSISTANT)
+            inTurnIds.add(assistantId)
 
             val payloads = ToolProtocol.extractPayloads(content)
             if (payloads.isEmpty()) {
+                // The turn is over. If it left the context past the threshold (a long answer in a small context), fold it
+                // now, while the person reads, instead of making their next message wait for it.
+                compactIfNeeded(afterTurn = true)
                 emit(AgentEvent.Done)
                 return@flow
             }
@@ -448,6 +532,7 @@ class AgentController(
                 else -> ToolProtocol.wrapResults(results)
             }
             val toolId = sink.save(NewMessage(MessageRole.TOOL, prompt, toolMs = toolMs))
+            promptMessageId = toolId
             emit(AgentEvent.MessageSaved(toolId, MessageRole.TOOL))
             if (stopRequested) {
                 emit(AgentEvent.Notice(NOTE_STOPPED))
@@ -493,21 +578,31 @@ ${request.prompt}""".trim()
         }
     }
 
+    /** [text] is null when the model produced nothing usable (failed, cut short, played the instruction back); [cancelled] when stopped. */
+    private class SummaryOutcome(val text: String?, val cancelled: Boolean)
+
     /**
      * Asks the loaded model for a summary of [head] (the oldest turns), folding in [previous], the summary of even older
      * ones. A hidden generation: nothing it streams is shown or saved here, and like [generateSearchQuery] it leaves the
      * engine without a matching state, so the next real round reads the (now shorter) conversation again.
-     * Null when it produced nothing usable, was stopped, or failed.
      */
-    private suspend fun summarize(head: List<ChatTurn>, previous: String, nCtx: Int, sessionId: String): String? {
+    private suspend fun summarize(head: List<ChatTurn>, previous: String, nCtx: Int, sessionId: String): SummaryOutcome {
         val maxTokens = Compaction.summaryTokens(nCtx)
+        val maxWords = maxTokens * 3 / 5
+        // The old messages go into the PROMPT, cut to what fits (see Compaction.buildTranscript): as chat history the planner
+        // drops whole turns that do not fit, and with a small context it dropped all of them.
+        val instructionTokens = ContextPlanner.estimateTokens(Compaction.summaryPrompt(previous, maxWords)) + 24
+        val budget = Compaction.transcriptBudget(
+            nCtx, ContextPlanner.estimateTokens(Compaction.SUMMARIZER_SYSTEM) + 12, instructionTokens, maxTokens
+        )
+        val transcript = Compaction.buildTranscript(head, budget)
         var finished: EngineEvent.Finished? = null
         return try {
             engineController.generate(
                 GenerationRequest(
                     system = Compaction.SUMMARIZER_SYSTEM,
-                    history = head.map { ChatTurn(it.role, Compaction.clip(it.content)) },
-                    prompt = Compaction.summaryPrompt(previous, maxTokens * 3 / 5),
+                    history = emptyList(),
+                    prompt = Compaction.summaryRequest(transcript, previous, maxWords),
                     expectedKey = "$sessionId:compact:${System.nanoTime()}",
                     maxTokens = maxTokens,
                     think = false,
@@ -515,11 +610,16 @@ ${request.prompt}""".trim()
                 )
             ).collect { event -> if (event is EngineEvent.Finished) finished = event }
             val result = finished
-            if (result != null && result.ok && !result.cancelled) Compaction.cleanSummary(result.answer, nCtx) else null
+            when {
+                result == null -> SummaryOutcome(null, false)
+                result.cancelled -> SummaryOutcome(null, true)
+                !result.ok -> SummaryOutcome(null, false)
+                else -> SummaryOutcome(Compaction.acceptSummary(result.answer, nCtx, head.joinToString("\n") { it.content }), false)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            null
+            SummaryOutcome(null, false)
         }
     }
 
@@ -547,6 +647,7 @@ ${request.prompt}""".trim()
         const val MAX_IDENTICAL_ROUNDS = 8
         const val MAX_CALLS_PER_ROUND = 16
         const val NOTE_STOPPED = "Stopped"
+        const val NOTE_THINKING_CUT = "Thinking reached its limit for this level; answering now."
 
         fun buildSystemPrompt(
             settings: EngineSettings,
@@ -573,29 +674,8 @@ ${request.prompt}""".trim()
                 "Use them when they are relevant and mention the source URLs you rely on. " +
                 "If they are empty, irrelevant or an error, say so and answer from your own knowledge."
 
-        /**
-         * System-prompt text for Native UI. It is part of the cached prompt prefix, so it is short and never
-         * changes per message: the model has to decide on its own, from the request, when a visual card fits.
-         */
-        const val INTERACTIVE_UI_HINT =
-            "Native UI cards are ON. Use one WITHOUT being asked whenever the answer is a comparison (X vs Y, \"compare\", \"difference between\"), pros and cons, a table, a ranking, a timeline, steps or a plan, key numbers, a summary card, or slides: " +
-                "write one short sentence, then ONE fenced ```bmoe-ui block. For normal chat, explanations, code and maths answer in plain text with no block. " +
-                "The block is rendered with native Jetpack Compose; never use HTML, CSS or JavaScript, and never say you cannot make visuals.\n" +
-                "Block = one compact, valid JSON object with short text. title is required, other fields optional: " +
-                "{\"type\":\"rich\",\"title\":\"..\",\"description\":\"..\"," +
-                "\"badges\":[{\"label\":\"..\",\"tone\":\"success|warning|danger|info|neutral\"}]," +
-                "\"metrics\":[{\"label\":\"..\",\"value\":\"..\",\"detail\":\"..\"}]," +
-                "\"comparison\":{\"leftTitle\":\"A\",\"rightTitle\":\"B\",\"rows\":[{\"label\":\"..\",\"left\":\"..\",\"right\":\"..\",\"highlight\":false}]}," +
-                "\"slides\":[{\"title\":\"..\",\"subtitle\":\"..\",\"body\":\"..\"}]," +
-                "\"lists\":[{\"title\":\"..\",\"style\":\"bullet|ordered\",\"items\":[{\"title\":\"..\",\"detail\":\"..\"}]}]," +
-                "\"cards\":[{\"title\":\"..\",\"subtitle\":\"..\",\"body\":\"..\"}]," +
-                "\"bars\":[{\"label\":\"..\",\"value\":70,\"valueLabel\":\"..\"}]," +
-                "\"timeline\":[{\"time\":\"..\",\"title\":\"..\",\"detail\":\"..\",\"status\":\"done|current|upcoming\"}]," +
-                "\"sections\":[{\"title\":\"..\",\"body\":\"..\"}]," +
-                "\"actions\":[{\"label\":\"..\",\"prompt\":\"..\"}]}.\n" +
-                "Example, \"compare cats and dogs\":\n```bmoe-ui\n" +
-                "{\"type\":\"rich\",\"title\":\"Cats vs Dogs\",\"comparison\":{\"leftTitle\":\"Cats\",\"rightTitle\":\"Dogs\",\"rows\":[{\"label\":\"Care\",\"left\":\"Low\",\"right\":\"High\"},{\"label\":\"Exercise\",\"left\":\"Little\",\"right\":\"Daily walks\"}]}}\n```\n" +
-                "Limits: 8 metrics/cards/slides, 12 rows/items/badges, 10 bars (0-100), 5 lists, 8 sections, 6 actions. Never invent measurements; label estimates. Actions send their prompt as a new user message."
+        /** The Native UI part of the system prompt: the variant index (tools/NativeUiGuide.kt). Short, and the same in every request. */
+        val INTERACTIVE_UI_HINT: String get() = NativeUiVariants.INDEX
 
         /** The user's message as a search query: first 200 characters, one line. */
         fun searchQueryFrom(message: String): String {
@@ -604,6 +684,10 @@ ${request.prompt}""".trim()
                 .trim().trim('"', '\'', '`')
             return query.take(200)
         }
+
+        /** Smart tool routing applies when it is switched on, there are at least two tools to choose from and load_tools exists. */
+        fun useToolRouting(settings: EngineSettings, switchedOn: Set<String>, loadToolsRegistered: Boolean): Boolean =
+            settings.toolRoutingEnabled && loadToolsRegistered && switchedOn.size >= 2
 
         /**
          * Tools the model may use this turn: file, code and utility tools by their switches, the web-page tools

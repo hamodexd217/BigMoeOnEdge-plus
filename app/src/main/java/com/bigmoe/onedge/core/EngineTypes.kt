@@ -24,7 +24,16 @@ enum class SpecSource(val code: Int) {
     /** The model's own multi-token-prediction head; the engine refuses to open a model without one. */
     MTP(1),
     /** Prompt-lookup drafting; works on every model. */
-    NGRAM(2)
+    NGRAM(2),
+    /**
+     * A DSpark block drafter: a second GGUF (arch "dflash", e.g. the Inkling 2 Mini drafter) attached to the model on the
+     * Models page that proposes several tokens at once from the target's layer inputs. Needs that file; the engine measures
+     * it against plain decoding in each request and switches it off when it is not faster (docs/dspark.md).
+     */
+    DSPARK(3);
+
+    /** Whether a load with this source passes the attached draft GGUF to the engine. DSpark always needs it; MTP only by its switch. */
+    fun usesDraftFile(separateMtpDraftEnabled: Boolean): Boolean = this == DSPARK || (this == MTP && separateMtpDraftEnabled)
 }
 
 /** Prefix-state reuse policy for the scored-choice/decision API (not ordinary chat turns). */

@@ -535,6 +535,7 @@ private fun ModelRow(
     val mtpSummary = when (settings.spec) {
         SpecSource.MTP -> tr("On \u2022 {0}", attachedName ?: tr("model's own head"))
         SpecSource.NGRAM -> tr("Off (n-gram guess-ahead is on)")
+        SpecSource.DSPARK -> if (attachedName != null) tr("DSpark \u2022 {0}", attachedName) else tr("DSpark \u2022 attach the drafter")
         SpecSource.OFF -> if (attachedName != null) tr("Off \u2022 sidecar: {0}", attachedName) else tr("Off")
     }
     AppCard(modifier = Modifier.fillMaxWidth()) {

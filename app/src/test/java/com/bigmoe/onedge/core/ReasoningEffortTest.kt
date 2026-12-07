@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -60,5 +61,35 @@ class ReasoningEffortTest {
         c.generate(request("")).toList()
         // an unknown or empty name is never passed on; it becomes High
         assertEquals(listOf("max", "high", "high"), fake.efforts)
+    }
+
+
+    // ---------------------------------------------------------------- thinking length for models without an effort
+
+    @Test
+    fun thinkingLevelsAreTheSameFiveNamesAndDefaultToMax() {
+        assertEquals("max", ReasoningEffort.MAX)
+        assertEquals("max", ReasoningEffort.normalizeThinkingLevel(null))
+        assertEquals("max", ReasoningEffort.normalizeThinkingLevel("nonsense"))
+        for (level in ReasoningEffort.LEVELS) assertEquals(level, ReasoningEffort.normalizeThinkingLevel(level))
+        assertEquals("low", ReasoningEffort.normalizeThinkingLevel("  LOW "))
+    }
+
+    @Test
+    fun budgetsGrowWithTheLevelAndOnlyMaxIsUnlimited() {
+        val budgets = ReasoningEffort.LEVELS.map { ReasoningEffort.thinkingBudgetTokens(it) }
+        assertEquals(listOf(256, 768, 2048, 6144, 0), budgets)
+        assertEquals(0, ReasoningEffort.thinkingBudgetTokens(null))
+        assertEquals(768, ReasoningEffort.thinkingBudgetChars("low"))
+    }
+
+    @Test
+    fun cutNoteKeepsTheEndOfTheReasoningAndOrdersTheAnswer() {
+        val note = ReasoningEffort.cutNote("start " + "m".repeat(5000) + " THE CONCLUSION")
+        assertTrue(note.startsWith("\n\n[Your reasoning hit its length limit"))
+        assertTrue(note.endsWith("THE CONCLUSION"))
+        assertFalse(note.contains("start "))
+        assertTrue(note.length < ReasoningEffort.CUT_NOTE_CHARS + 300)
+        assertTrue(ReasoningEffort.cutNote("short").endsWith("short"))
     }
 }

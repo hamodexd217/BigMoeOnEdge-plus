@@ -1,0 +1,143 @@
+# 0008 - Qwen4 (final) support, backported from upstream llama.cpp 1.1.1
+#
+# Why: the vendored 9f57b445 predates the final Qwen4 release. Its `qwen4exp` architecture is the right one (the official
+# Qwen4-35B-A3B GGUFs still say `qwen4exp`), but the final files need four things it lacks. Found by diffing the two trees; the
+# first one is what stops the load outright:
+#   1. llama-vocab.cpp: tokenizer.ggml.pre = "qwen4" (Qwen3.5 regex + tiktoken-style ignore_merges). Unknown value = load throws
+#      "unknown pre-tokenizer type: 'qwen4'".
+#   2. models/qwen4exp.cpp: the PLE conv kernel is stored [kernel, 1, channels] (the preview: [kernel, channels]); accept both
+#      (TENSOR_ALLOW_RESHAPE, same element order, the graph keeps reading the 2-D view). Also the 40-layer type (35B.A3B), a
+#      guard against dividing by zero experts, and plain gated-FFN layers for a dense variant (no router).
+#   3. common/parsers/qwen3-coder.cpp: Qwen4's compact reasoning ("<think>" + text + "</think>", no newlines) and its
+#      "<|im_start|>tool\n" role marker, detected from the template the way upstream 1.1.1 does it.
+# Deliberately NOT taken from 1.1.1: its recurrent-state replay (rs_replay), the per-tensor scale API changes and the PEG parser
+# rewrite; they belong to a larger upstream move and would drop the Unsloth-layout Inkling 2 loader of patch 0007.
+# Apply with: patch -p1 (from third_party/llama.cpp), after 0001-0007.
+diff -ruN a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+--- a/common/parsers/qwen3-coder.cpp	2026-12-05 02:58:20.628841364 +0000
++++ b/common/parsers/qwen3-coder.cpp	2026-12-05 02:58:20.630755916 +0000
+@@ -20,12 +20,30 @@
+ 
+     auto is_qwen3_coder  = !supports_reasoning;
+ 
++    // BigMoeOnEdge (from upstream 1.1.1): Qwen4 writes compact reasoning, "<think>" + reasoning + "</think>" + content with no
++    // separators, unlike the "<think>\n...\n</think>\n\n" of Qwen3.5. Its template shows it when thinking is turned off.
++    bool compact_think = false;
++    if (supports_reasoning) {
++        autoparser::generation_params probe;
++        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
++        probe.add_generation_prompt = true;
++        probe.enable_thinking       = false;
++        try {
++            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
++        } catch (const std::exception &) {
++            // a template that cannot render without thinking keeps the default layout
++        }
++    }
++
+     if (supports_reasoning) {
+         data.thinking_start_tag = "<think>";
+         // Support both </think> and <tool_call> as reasoning end sequences.
+         // The newline variant comes first so it is included in the forced message
+         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+         data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
++        if (compact_think) {
++            data.thinking_end_tags = { "</think>", "<tool_call>" };
++        }
+         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
+     }
+ 
+@@ -33,6 +51,7 @@
+         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
++        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
+         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+     };
+@@ -47,9 +66,9 @@
+ 
+         data.generation_prompt = GEN_PREFIX;
+         if (supports_reasoning) {
+-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
++            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-                data.generation_prompt += "\n</think>\n\n";
++                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+             }
+         }
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+diff -ruN a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+--- a/src/llama-vocab.cpp	2026-12-05 02:58:20.622567897 +0000
++++ b/src/llama-vocab.cpp	2026-12-05 02:58:20.624017589 +0000
+@@ -2575,6 +2575,12 @@
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
+             } else if (
++                    tokenizer_pre == "qwen4") {
++                // Qwen4: hashes like Qwen3.5 but is tiktoken-encoded (a word that is a whole token is taken as is)
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
++            } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
+             } else if (
+diff -ruN a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp	2026-12-05 02:58:20.625321086 +0000
++++ b/src/models/qwen4exp.cpp	2026-12-05 02:58:20.626542056 +0000
+@@ -167,6 +167,7 @@
+ 
+     switch (hparams.n_layer()) {
+         case 48: type = LLM_TYPE_A3B; break;
++        case 40: type = LLM_TYPE_35B_A3B; break; // Qwen4-35B-A3B
+         default: type = LLM_TYPE_UNKNOWN;
+     }
+ }
+@@ -225,7 +226,7 @@
+     auto load_block = [&](int il, int flags) {
+         auto & layer = layers[il];
+ 
+-        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
++        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
+         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
+ 
+         const int64_t head_k_dim = hparams.ssm_d_state;
+@@ -294,7 +295,17 @@
+             layer.ple_norm_key   = create_tensor(tn(LLM_TENSOR_PLE_NORM_KEY,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+             layer.ple_norm_query = create_tensor(tn(LLM_TENSOR_PLE_NORM_QUERY, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+             layer.ple_norm_conv  = create_tensor(tn(LLM_TENSOR_PLE_NORM_CONV,  "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+-            layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, hc_dim }, flags);
++            // BigMoeOnEdge: Qwen4 files store this as [kernel, 1, hc_dim]; the Flash-Next preview as [kernel, hc_dim]. Same element order, so
++        // load either as [kernel, hc_dim], which is what the tap loop in the graph reads.
++        layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, hc_dim }, flags | TENSOR_ALLOW_RESHAPE);
++        }
++
++        if (n_expert == 0) {
++            // BigMoeOnEdge (from upstream 1.1.1): a dense variant has an ordinary gated FFN and no router
++            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), { n_embd, hparams.n_ff(il) }, flags);
++            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), { n_embd, hparams.n_ff(il) }, flags);
++            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), { hparams.n_ff(il), n_embd }, flags);
++            return;
+         }
+ 
+         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+@@ -1217,7 +1228,17 @@
+ }
+ 
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+-    GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
++    if (model.layers[il].ffn_gate_inp == nullptr) {
++        // dense variant (see load_arch_tensors): an ordinary gated FFN
++        cur = build_ffn(cur,
++            model.layers[il].ffn_up,   NULL, NULL,
++            model.layers[il].ffn_gate, NULL, NULL,
++            model.layers[il].ffn_down, NULL, NULL,
++            NULL,
++            LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(cur, "ffn_out", il);
++        return cur;
++    }
+ 
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,

@@ -7,54 +7,42 @@ bool is_inkling_template(const std::string & src) {
 
 // the template makes one message block per content part, but a media marker comes inside the text of a message
 // <header><|content_text|>{media}text<|end_message|> --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
-static void inkling_split_media(std::string & prompt) {
+static void inkling_split_media(common_chat_prompt & prompt) {
     const std::string TEXT      = "<|content_text|>";
     const std::string END       = "<|end_message|>";
     const std::string MEDIA_BEG = "<__media_";
     const std::string MEDIA_END = "__>";
 
-    std::string out;
-    size_t pos = 0;
-    while (pos < prompt.size()) {
-        const size_t text_pos = prompt.find(TEXT, pos);
-        if (text_pos == std::string::npos) {
-            break;
-        }
-        const size_t body_pos = text_pos + TEXT.size();
-        const size_t end_pos  = prompt.find(END, body_pos);
-        if (end_pos == std::string::npos) {
-            break;
-        }
-        const size_t header_pos = prompt.rfind("<|message_", text_pos);
-        const size_t media_pos  = prompt.find(MEDIA_BEG, body_pos);
-        if (header_pos == std::string::npos || header_pos < pos || media_pos == std::string::npos || media_pos >= end_pos) {
-            // a text block without media is kept as it is
-            out.append(prompt, pos, end_pos + END.size() - pos);
-            pos = end_pos + END.size();
+    std::vector<common_chat_prompt_part> out;
+    for (size_t i = 0; i < prompt.parts.size(); i++) {
+        const auto & part = prompt.parts[i];
+        const bool in_text_block = part.is_input && part.text.find(MEDIA_BEG) != std::string::npos &&
+            !out.empty() && !out.back().is_input && string_ends_with(out.back().text, TEXT) &&
+            i + 1 < prompt.parts.size() && !prompt.parts[i + 1].is_input && string_starts_with(prompt.parts[i + 1].text, END);
+        const size_t header_pos = in_text_block ? out.back().text.rfind("<|message_") : std::string::npos;
+        if (header_pos == std::string::npos) {
+            out.push_back(part);
             continue;
         }
-        const std::string header = prompt.substr(header_pos, text_pos - header_pos);
+        const std::string header = out.back().text.substr(header_pos, out.back().text.size() - TEXT.size() - header_pos);
 
-        out.append(prompt, pos, text_pos - pos); // up to the text token, which is only written for a text segment
-        std::string rest = prompt.substr(body_pos, end_pos - body_pos);
+        std::string rest = part.text;
         for (bool first = true; !rest.empty(); first = false) {
             const size_t beg      = rest.find(MEDIA_BEG);
             const size_t end      = beg == std::string::npos ? beg : rest.find(MEDIA_END, beg);
             const bool   is_media = beg == 0 && end != std::string::npos;
             const size_t len      = is_media ? end + MEDIA_END.size() : (end == std::string::npos ? rest.size() : beg);
             if (!first) {
-                out += END + header + (is_media ? "" : TEXT);
-            } else if (!is_media) {
-                out += TEXT;
+                out.push_back({ END + header + (is_media ? "" : TEXT), false });
+            } else if (is_media) {
+                // mtmd opens the media block
+                out.back().text.resize(out.back().text.size() - TEXT.size());
             }
-            out.append(rest, 0, len);
+            out.push_back({ rest.substr(0, len), true });
             rest.erase(0, len);
         }
-        out.append(prompt, end_pos, END.size());
-        pos = end_pos + END.size();
     }
-    out.append(prompt, pos, std::string::npos);
-    prompt = std::move(out);
+    prompt.parts = std::move(out);
 }
 
 // Inkling 1 and 2 - the assistant turn is a list of blocks, all closed by <|end_message|>:
@@ -112,7 +100,7 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     auto use_tools           = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto header = p.literal(HEADER);
         auto end    = p.literal(END);
 
@@ -133,15 +121,14 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
         }
 
         auto tool_choice = p.choice();
-        size_t tool_index = 0;
-        foreach_function(inputs.tools, [&](const json & tool) {
+        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
             const auto & function = tool.at("function");
             std::string  name     = function.at("name");
 
             auto open = p.tool_name(p.literal(name)) + p.literal(TOOL_JSON) + p.literal("{\"name\":" + json(name).dump() + ",\"args\":");
             auto args = p.tool_args(p.json());
 
-            tool_choice |= p.rule("tool-" + std::to_string(tool_index++), p.tool(p.tool_open(open) + args + p.tool_close(p.literal("}")) + end));
+            tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(p.tool_open(open) + args + p.tool_close(p.literal("}")) + end));
         });
 
         // tool calls are the last blocks of the turn
@@ -155,12 +142,10 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
         return blocks + p.optional(tool_calls);
     });
 
-    data.parser = parser.save();
-
     if (has_response_format || use_tools) {
         data.grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            parser.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
 
         if (data.grammar_lazy) {

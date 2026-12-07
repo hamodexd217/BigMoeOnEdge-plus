@@ -29,6 +29,17 @@ class SettingsViewModel(
     private val apiServer: com.bigmoe.onedge.server.ApiServerController
 ) : ViewModel() {
 
+    /** Result of the last "Check for updates" tap: Idle until the first tap, Checking while the request runs. */
+    private val _updateState = kotlinx.coroutines.flow.MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState
+
+    /** One request to GitHub, started by the button only. [checker] is created by the screen (it knows the installed version). */
+    fun checkForUpdates(checker: com.bigmoe.onedge.update.UpdateChecker) {
+        if (_updateState.value is UpdateUiState.Checking) return
+        _updateState.value = UpdateUiState.Checking
+        viewModelScope.launch { _updateState.value = UpdateUiState.Done(checker.check()) }
+    }
+
     /** null until the first DataStore read finished, so the screen never seeds text fields with defaults. */
     val settingsState: StateFlow<EngineSettings?> = dataStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -56,6 +67,7 @@ class SettingsViewModel(
     fun updateToolsCodeEnabled(v: Boolean) = launch { dataStore.updateToolsCodeEnabled(v) }
     fun updateToolsUtilitiesEnabled(v: Boolean) = launch { dataStore.updateToolsUtilitiesEnabled(v) }
     fun updateToolsExternalEnabled(v: Boolean) = launch { dataStore.updateToolsExternalEnabled(v) }
+    fun updateToolRoutingEnabled(v: Boolean) = launch { dataStore.updateToolRoutingEnabled(v) }
     fun updateExternalToolsJson(v: String) = launch { dataStore.updateExternalToolsJson(v) }
     fun updateToolResultChars(v: Int) = launch { dataStore.updateToolResultChars(v) }
     fun updateThinkAfterTools(v: Boolean) = launch { dataStore.updateThinkAfterTools(v) }
@@ -149,8 +161,14 @@ class SettingsViewModel(
     fun reloadModel() = launch {
         val ready = engineController.state.value as? EngineState.Ready ?: return@launch
         val s = dataStore.settingsFlow.first()
-        val draftPath = if (s.spec == SpecSource.MTP && s.separateMtpDraftEnabled)
+        val draftPath = if (s.spec.usesDraftFile(s.separateMtpDraftEnabled))
             modelManager.draftForModel(ready.info.path) else null
         engineController.loadModel(ready.info.path, s.toLoadConfig(), ready.info.mmprojPath, draftPath)
     }
+}
+
+sealed interface UpdateUiState {
+    data object Idle : UpdateUiState
+    data object Checking : UpdateUiState
+    data class Done(val result: com.bigmoe.onedge.update.UpdateResult) : UpdateUiState
 }

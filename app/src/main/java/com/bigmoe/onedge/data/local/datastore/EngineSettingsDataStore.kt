@@ -125,6 +125,11 @@ data class EngineSettings(
     val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
     /** Reasoning effort for models whose template reads one (empty = the model's default); see ReasoningEffort. */
     val reasoningEffort: String = ReasoningEffort.DEFAULT,
+    /**
+     * Thinking length for models that cannot take an effort (the chooser in the input bar): a cap on the reasoning, see
+     * [ReasoningEffort.thinkingBudgetTokens]. Max (the default) = no cap.
+     */
+    val thinkingLevel: String = ReasoningEffort.MAX,
     val isWebSearchEnabled: Boolean = false,
     val webSearchMode: WebSearchMode = WebSearchMode.ALWAYS,
     /** Allow compact, structured native UI blocks when explicitly requested; off keeps ordinary replies lean. */
@@ -139,6 +144,11 @@ data class EngineSettings(
     val toolsUtilitiesEnabled: Boolean = false,
     /** The model may call the HTTP tools and MCP servers listed in [externalToolsJson]. */
     val toolsExternalEnabled: Boolean = false,
+    /**
+     * Smart tool routing: the system prompt names the enabled tools by group and the model loads the descriptions it needs
+     * with load_tools. Smaller, stable prompt; one extra round the first time a tool is used. Off by default.
+     */
+    val toolRoutingEnabled: Boolean = false,
     /** The external-tools list as JSON (see ExternalToolsJson). Headers may hold API keys, stored like the search key. */
     val externalToolsJson: String = "[]",
     /** Longest tool result handed back to the model, in characters. The model reads every one of them before it can go on. */
@@ -329,6 +339,7 @@ class EngineSettingsDataStore(private val context: Context) {
         val THINKING = booleanPreferencesKey("thinking_enabled_v2")
         val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
         val REASONING_EFFORT = stringPreferencesKey("reasoning_effort")
+        val THINKING_LEVEL = stringPreferencesKey("thinking_level")
         val WEB_SEARCH = booleanPreferencesKey("is_web_search_enabled")
         val WEB_SEARCH_MODE = stringPreferencesKey("web_search_mode")
         val INTERACTIVE_UI = booleanPreferencesKey("interactive_ui_enabled")
@@ -338,6 +349,7 @@ class EngineSettingsDataStore(private val context: Context) {
         val TOOLS_CODE = booleanPreferencesKey("tools_code")
         val TOOLS_UTILITIES = booleanPreferencesKey("tools_utilities")
         val TOOLS_EXTERNAL = booleanPreferencesKey("tools_external")
+        val TOOL_ROUTING = booleanPreferencesKey("tool_routing")
         val EXTERNAL_TOOLS_JSON = stringPreferencesKey("external_tools_json")
         val TOOL_RESULT_CHARS = intPreferencesKey("tool_result_chars")
         val THINK_AFTER_TOOLS = booleanPreferencesKey("think_after_tools")
@@ -421,6 +433,7 @@ class EngineSettingsDataStore(private val context: Context) {
             thinkingEnabled = p[Keys.THINKING] ?: d.thinkingEnabled,
             systemPrompt = p[Keys.SYSTEM_PROMPT] ?: d.systemPrompt,
             reasoningEffort = ReasoningEffort.normalize(p[Keys.REASONING_EFFORT]),
+            thinkingLevel = ReasoningEffort.normalizeThinkingLevel(p[Keys.THINKING_LEVEL]),
             isWebSearchEnabled = p[Keys.WEB_SEARCH] ?: d.isWebSearchEnabled,
             webSearchMode = enumOrDefault(p[Keys.WEB_SEARCH_MODE], d.webSearchMode),
             interactiveUiEnabled = p[Keys.INTERACTIVE_UI] ?: d.interactiveUiEnabled,
@@ -430,6 +443,7 @@ class EngineSettingsDataStore(private val context: Context) {
             toolsCodeEnabled = p[Keys.TOOLS_CODE] ?: d.toolsCodeEnabled,
             toolsUtilitiesEnabled = p[Keys.TOOLS_UTILITIES] ?: d.toolsUtilitiesEnabled,
             toolsExternalEnabled = p[Keys.TOOLS_EXTERNAL] ?: d.toolsExternalEnabled,
+            toolRoutingEnabled = p[Keys.TOOL_ROUTING] ?: d.toolRoutingEnabled,
             externalToolsJson = p[Keys.EXTERNAL_TOOLS_JSON] ?: d.externalToolsJson,
             toolResultChars = p[Keys.TOOL_RESULT_CHARS] ?: d.toolResultChars,
             thinkAfterTools = p[Keys.THINK_AFTER_TOOLS] ?: d.thinkAfterTools,
@@ -545,6 +559,7 @@ class EngineSettingsDataStore(private val context: Context) {
     suspend fun updateThinkingEnabled(v: Boolean) = set(Keys.THINKING, v)
     suspend fun updateSystemPrompt(v: String) = set(Keys.SYSTEM_PROMPT, v)
     suspend fun updateReasoningEffort(v: String) = set(Keys.REASONING_EFFORT, ReasoningEffort.normalize(v))
+    suspend fun updateThinkingLevel(v: String) = set(Keys.THINKING_LEVEL, ReasoningEffort.normalizeThinkingLevel(v))
     suspend fun updateWebSearchEnabled(v: Boolean) = set(Keys.WEB_SEARCH, v)
     suspend fun updateWebSearchMode(v: WebSearchMode) = set(Keys.WEB_SEARCH_MODE, v.name)
     suspend fun updateInteractiveUiEnabled(v: Boolean) = set(Keys.INTERACTIVE_UI, v)
@@ -554,6 +569,7 @@ class EngineSettingsDataStore(private val context: Context) {
     suspend fun updateToolsCodeEnabled(v: Boolean) = set(Keys.TOOLS_CODE, v)
     suspend fun updateToolsUtilitiesEnabled(v: Boolean) = set(Keys.TOOLS_UTILITIES, v)
     suspend fun updateToolsExternalEnabled(v: Boolean) = set(Keys.TOOLS_EXTERNAL, v)
+    suspend fun updateToolRoutingEnabled(v: Boolean) = set(Keys.TOOL_ROUTING, v)
     suspend fun updateExternalToolsJson(v: String) = set(Keys.EXTERNAL_TOOLS_JSON, v)
     suspend fun updateToolResultChars(v: Int) = set(Keys.TOOL_RESULT_CHARS, v.coerceIn(500, 20_000))
     suspend fun updateThinkAfterTools(v: Boolean) = set(Keys.THINK_AFTER_TOOLS, v)

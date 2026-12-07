@@ -1,0 +1,401 @@
+diff -ruN a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+--- a/ggml/include/ggml-cpu.h	2026-12-02 19:56:31.320292774 +0000
++++ b/ggml/include/ggml-cpu.h	2026-12-02 19:56:33.998098085 +0000
+@@ -140,6 +140,15 @@
+ 
+     GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cpu_reg(void);
+ 
++    // BigMoeOnEdge expert-ready hook (see docs/seam.md section 3 of BigMoeOnEdge, and
++    // patches/0002-ggml-cpu-expert-ready-hook.patch in BigMoeOnEdgeExtended).
++    // Called by the CPU MoE kernel (ggml_compute_forward_mul_mat_id) once per ROUTED expert, right
++    // before that expert's weight slice is consumed. Every compute thread calls it for every routed
++    // expert and the hook may block (until the expert's slice has been read from flash).
++    // No hook registered = a single null check. Set/clear it only while no graph is computing.
++    typedef void (*ggml_expert_ready_hook_t)(const struct ggml_tensor * src0, int expert, void * user_data);
++    GGML_BACKEND_API void ggml_cpu_set_expert_ready_hook(ggml_expert_ready_hook_t hook, void * user_data);
++
+     GGML_BACKEND_API void ggml_cpu_fp32_to_fp32(const float *,       float *, int64_t);
+     GGML_BACKEND_API void ggml_cpu_fp32_to_i32 (const float *,     int32_t *, int64_t);
+     GGML_BACKEND_API void ggml_cpu_fp32_to_fp16(const float *, ggml_fp16_t *, int64_t);
+diff -ruN a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+--- a/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-02 19:56:31.329325950 +0000
++++ b/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-02 19:56:34.095711396 +0000
+@@ -1511,6 +1511,15 @@
+ 
+ // ggml_compute_forward_mul_mat_id
+ 
++// BigMoeOnEdge expert-ready hook (see ggml-cpu.h). Written only between graph computes.
++static ggml_expert_ready_hook_t g_expert_ready_hook      = NULL;
++static void *                   g_expert_ready_user_data = NULL;
++
++void ggml_cpu_set_expert_ready_hook(ggml_expert_ready_hook_t hook, void * user_data) {
++    g_expert_ready_user_data = user_data;
++    g_expert_ready_hook      = hook;
++}
++
+ #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ids->ne[0]*ids->ne[1] + (i1)]
+ 
+ struct mmid_row_mapping {
+@@ -1721,6 +1730,15 @@
+             continue;
+         }
+ 
++        // Wait point for streamed experts (BEFORE the tiled path, which `continue`s): block until expert `cur_a`'s slice is resident. There is no
++        // barrier inside this loop, so a thread waiting here cannot deadlock the threadpool.
++        {
++            ggml_expert_ready_hook_t hook = g_expert_ready_hook;
++            if (hook != NULL) {
++                hook(src0, cur_a, g_expert_ready_user_data);
++            }
++        }
++
+         // tiled takes over if profitable for this expert (see tiled.h)
+         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+             continue;
+diff -ruN a/include/llama.h b/include/llama.h
+--- a/include/llama.h	2026-12-02 19:56:32.146268299 +0000
++++ b/include/llama.h	2026-12-02 19:56:34.508281755 +0000
+@@ -593,6 +593,12 @@
+     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
++
++    // Layers whose weights are stored in the file. Differs from llama_model_n_layer() for a looped model (Inkling 2 Mini),
++    // whose later passes through a run of layers are extra cache slots that reuse the same weights.
++    LLAMA_API int32_t llama_model_n_layer_phys(const struct llama_model * model);
++    // The stored layer whose weights cache slot `il` (0 <= il < llama_model_n_layer()) uses; il itself for an ordinary model.
++    LLAMA_API int32_t llama_model_layer_phys  (const struct llama_model * model, int32_t il);
+     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
+diff -ruN a/src/llama-arch.cpp b/src/llama-arch.cpp
+--- a/src/llama-arch.cpp	2026-12-02 19:56:33.674886064 +0000
++++ b/src/llama-arch.cpp	2026-12-02 19:56:34.509153281 +0000
+@@ -544,6 +544,8 @@
+     { LLM_TENSOR_OUTPUT_NORM_LFM2,                       "token_embd_norm" }, // fix for wrong tensor name
+     { LLM_TENSOR_OUTPUT,                                 "output" },
+     { LLM_TENSOR_OUTPUT_RES_QUERY,                       "output_res_query" },
++    { LLM_TENSOR_LOOP_RES_QUERY,    "loop_res_query" },
++    { LLM_TENSOR_LOOP_KV_RES_QUERY, "loop_kv_res_query" },
+     { LLM_TENSOR_ROPE_FREQS,                             "rope_freqs" },
+     { LLM_TENSOR_HRM_Z_L_INIT,                           "hrm.z_l_init" },
+     { LLM_TENSOR_ATTN_NORM,                              "blk.%d.attn_norm" },
+@@ -612,6 +614,18 @@
+     { LLM_TENSOR_LOOP_FFN_CTRL_DOWN,                     "blk.%d.loop_ffn_ctrl_down" },
+     { LLM_TENSOR_LOOP_FFN_CTRL_GAIN,                     "blk.%d.loop_ffn_ctrl_gain" },
+     { LLM_TENSOR_LOOP_FFN_CTRL_FORGET,                   "blk.%d.loop_ffn_ctrl_forget" },
++    { LLM_TENSOR_LOOP_LEGACY_ATTN_DOWN, "blk.%d.loop_attn_down" },
++    { LLM_TENSOR_LOOP_LEGACY_ATTN_GAIN, "blk.%d.loop_attn_gain" },
++    { LLM_TENSOR_LOOP_LEGACY_ATTN_FORGET, "blk.%d.loop_attn_forget" },
++    { LLM_TENSOR_LOOP_LEGACY_K_DOWN, "blk.%d.loop_k_down" },
++    { LLM_TENSOR_LOOP_LEGACY_K_GAIN, "blk.%d.loop_k_gain" },
++    { LLM_TENSOR_LOOP_LEGACY_K_FORGET, "blk.%d.loop_k_forget" },
++    { LLM_TENSOR_LOOP_LEGACY_V_DOWN, "blk.%d.loop_v_down" },
++    { LLM_TENSOR_LOOP_LEGACY_V_GAIN, "blk.%d.loop_v_gain" },
++    { LLM_TENSOR_LOOP_LEGACY_V_FORGET, "blk.%d.loop_v_forget" },
++    { LLM_TENSOR_LOOP_LEGACY_MLP_DOWN, "blk.%d.loop_mlp_down" },
++    { LLM_TENSOR_LOOP_LEGACY_MLP_GAIN, "blk.%d.loop_mlp_gain" },
++    { LLM_TENSOR_LOOP_LEGACY_MLP_FORGET, "blk.%d.loop_mlp_forget" },
+     { LLM_TENSOR_STREAM_EMBD,                            "stream_embd" },
+     { LLM_TENSOR_DEPTH_MEM_STATE_WRITE,                  "depth_mem_state_write" },
+     { LLM_TENSOR_DEPTH_MEM_META_WRITE,                   "depth_mem_meta_write" },
+@@ -1001,6 +1015,8 @@
+     {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_OUTPUT_NORM_LFM2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_OUTPUT_RES_QUERY,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_RES_QUERY,    {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_KV_RES_QUERY, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DEC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_ENC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_ROPE_FREQS,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ROPE}},
+@@ -1303,6 +1319,18 @@
+     {LLM_TENSOR_LOOP_FFN_CTRL_DOWN,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOP_FFN_CTRL_GAIN,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOP_FFN_CTRL_FORGET,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_ATTN_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_ATTN_GAIN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_ATTN_FORGET, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_K_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_K_GAIN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_K_FORGET, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_V_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_V_GAIN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_V_FORGET, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_MLP_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_MLP_GAIN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP_LEGACY_MLP_FORGET, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_STREAM_EMBD,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_ADD}},
+     {LLM_TENSOR_DEPTH_MEM_STATE_WRITE,      {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DEPTH_MEM_META_WRITE,       {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+diff -ruN a/src/llama-arch.h b/src/llama-arch.h
+--- a/src/llama-arch.h	2026-12-02 19:56:33.675022178 +0000
++++ b/src/llama-arch.h	2026-12-02 19:56:34.509364135 +0000
+@@ -553,6 +553,8 @@
+     LLM_TENSOR_OUTPUT_NORM,
+     LLM_TENSOR_OUTPUT_NORM_LFM2, // fix for wrong tensor name
+     LLM_TENSOR_OUTPUT_RES_QUERY,
++    LLM_TENSOR_LOOP_RES_QUERY,    // inkling2 earlier layout: the q message queries of all core layers, [n_embd, 2*core layers]
++    LLM_TENSOR_LOOP_KV_RES_QUERY, // inkling2 earlier layout: the k and v message queries of all core layers
+     LLM_TENSOR_ROPE_FREQS,
+     LLM_TENSOR_ROPE_FACTORS_LONG,
+     LLM_TENSOR_ROPE_FACTORS_SHORT,
+@@ -631,6 +633,18 @@
+     LLM_TENSOR_LOOP_FFN_CTRL_DOWN,
+     LLM_TENSOR_LOOP_FFN_CTRL_GAIN,
+     LLM_TENSOR_LOOP_FFN_CTRL_FORGET,
++    LLM_TENSOR_LOOP_LEGACY_ATTN_DOWN,
++    LLM_TENSOR_LOOP_LEGACY_ATTN_GAIN,
++    LLM_TENSOR_LOOP_LEGACY_ATTN_FORGET,
++    LLM_TENSOR_LOOP_LEGACY_K_DOWN,
++    LLM_TENSOR_LOOP_LEGACY_K_GAIN,
++    LLM_TENSOR_LOOP_LEGACY_K_FORGET,
++    LLM_TENSOR_LOOP_LEGACY_V_DOWN,
++    LLM_TENSOR_LOOP_LEGACY_V_GAIN,
++    LLM_TENSOR_LOOP_LEGACY_V_FORGET,
++    LLM_TENSOR_LOOP_LEGACY_MLP_DOWN,
++    LLM_TENSOR_LOOP_LEGACY_MLP_GAIN,
++    LLM_TENSOR_LOOP_LEGACY_MLP_FORGET,
+     LLM_TENSOR_STREAM_EMBD,
+     LLM_TENSOR_DEPTH_MEM_STATE_WRITE,
+     LLM_TENSOR_DEPTH_MEM_META_WRITE,
+diff -ruN a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp	2026-12-02 19:56:33.678875585 +0000
++++ b/src/llama-model.cpp	2026-12-02 19:56:34.550021785 +0000
+@@ -425,6 +425,25 @@
+         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
+     }
+ 
++    // the earlier looped Inkling 2 layout (Unsloth): general.architecture = inkling2 carrying the full loop signature is
++    // run by the looped model in compatibility mode; the arch stays inkling2 so that the file's own keys are read
++    if (arch == LLM_ARCH_INKLING2) {
++        uint32_t core_start = 0, core_end = 0, n_loops = 0, gate_rank = 0;
++        if (ml.get_key(std::string("inkling2.loop.core_start"), core_start, false) &&
++            ml.get_key(std::string("inkling2.loop.core_end"),   core_end,   false) &&
++            ml.get_key(std::string("inkling2.num_loops"),       n_loops,    false) &&
++            ml.get_key(std::string("inkling2.loop.gate_rank"),  gate_rank,  false)) {
++            auto * model = new llama_model_inkling2_loop(params);
++            model->legacy = true;
++            model->arch   = arch;
++            if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
++                delete model;
++                throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'");
++            }
++            return model;
++        }
++    }
++
+     return llama_model_create(arch, params);
+ }
+ 
+@@ -3717,6 +3736,14 @@
+     return model->hparams.n_layer();
+ }
+ 
++int32_t llama_model_n_layer_phys(const llama_model * model) {
++    return model->n_layer_phys();
++}
++
++int32_t llama_model_layer_phys(const llama_model * model, int32_t il) {
++    return il < 0 || il >= (int32_t) model->hparams.n_layer() ? il : model->layer_phys(il);
++}
++
+ int32_t llama_model_n_layer_nextn(const llama_model * model) {
+     return model->hparams.n_layer_nextn;
+ }
+diff -ruN a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h	2026-12-02 19:56:33.679152004 +0000
++++ b/src/llama-model.h	2026-12-02 19:56:34.550774262 +0000
+@@ -1093,6 +1093,10 @@
+     // optional, runs after the scale pass
+     virtual void post_arch_tensors(llama_model_loader &) {}
+ 
++    // looped models: the layers stored in the file, and the stored layer behind cache slot il
++    virtual int n_layer_phys() const { return (int) hparams.n_layer(); }
++    virtual int layer_phys(int il) const { return il; }
++
+ protected:
+     llama_model_params params;
+ 
+diff -ruN a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+--- a/src/models/inkling2-loop.cpp	2026-12-02 19:56:33.684770194 +0000
++++ b/src/models/inkling2-loop.cpp	2026-12-02 19:56:34.560484319 +0000
+@@ -7,11 +7,41 @@
+ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
+     llama_model_inkling2::load_arch_hparams(ml);
+ 
+-    ml.get_key(LLM_KV_LOOP_START,     core_start);
+-    ml.get_key(LLM_KV_LOOP_END,       core_end);
+-    ml.get_key(LLM_KV_LOOP_COUNT,     n_passes);
+-    ml.get_key(LLM_KV_LOOP_GATE_RANK, gate_rank);
+-    ml.get_key(LLM_KV_LOOP_VARYING,   varying, false);
++    if (legacy) {
++        ml.get_key(std::string("inkling2.loop.core_start"), core_start);
++        ml.get_key(std::string("inkling2.loop.core_end"),   core_end);
++        ml.get_key(std::string("inkling2.num_loops"),       n_passes);
++        ml.get_key(std::string("inkling2.loop.gate_rank"),  gate_rank);
++        varying = false;
++
++        // block_count and the per-layer arrays count layer VISITS: the pre-loop layers, every pass of the core, the rest.
++        // Fold them back to the stored layers (the weights are stored once), taking each layer's first visit.
++        const uint32_t core_len = core_end > core_start ? core_end - core_start : 0;
++        const uint32_t n_visit  = hparams.n_layer();
++        const uint32_t extra    = n_passes > 1 ? (n_passes - 1)*core_len : 0;
++        if (!core_len || n_passes < 2 || extra >= n_visit || core_end > n_visit - extra) {
++            throw std::runtime_error(format("inkling2 (earlier looped layout): invalid loop core [%u, %u) with %u passes for %u layer visits",
++                    core_start, core_end, n_passes, n_visit));
++        }
++        const uint32_t n_stored = n_visit - extra;
++        for (uint32_t p = 0; p < n_stored; ++p) {
++            const uint32_t v = p < core_end ? p : p + extra;
++            hparams.n_head_arr[p]        = hparams.n_head_arr[v];
++            hparams.n_head_kv_arr[p]     = hparams.n_head_kv_arr[v];
++            hparams.n_ff_arr[p]          = hparams.n_ff_arr[v];
++            hparams.n_ff_exp_arr[p]      = hparams.n_ff_exp_arr[v];
++            hparams.n_expert_used_arr[p] = hparams.n_expert_used_arr[v];
++            hparams.is_swa_impl[p]       = hparams.is_swa_impl[v];
++            hparams.is_recr_impl[p]      = hparams.is_recr_impl[v];
++        }
++        hparams.n_layer_all = n_stored;
++    } else {
++        ml.get_key(LLM_KV_LOOP_START,     core_start);
++        ml.get_key(LLM_KV_LOOP_END,       core_end);
++        ml.get_key(LLM_KV_LOOP_COUNT,     n_passes);
++        ml.get_key(LLM_KV_LOOP_GATE_RANK, gate_rank);
++        ml.get_key(LLM_KV_LOOP_VARYING,   varying, false);
++    }
+ 
+     n_phys = hparams.n_layer();
+     const uint32_t block = hparams.attn_res_block_size;
+@@ -40,9 +70,52 @@
+     }
+ }
+ 
++// a missing tensor of the earlier layout is reported with the names the file has, so a different naming can be fixed
++static void require_tensor(llama_model_loader & ml, const std::string & name) {
++    if (ml.get_weight(name.c_str())) {
++        return;
++    }
++    std::string similar;
++    int n = 0;
++    for (const auto & it : ml.weights_map) {
++        if (n < 24 && (it.first.find("loop") != std::string::npos || it.first.find("res_query") != std::string::npos)) {
++            similar += (n++ ? ", " : "") + it.first;
++        }
++    }
++    throw std::runtime_error(format("inkling2 (earlier looped layout): tensor '%s' not found; tensors with 'loop' or 'res_query' in the file: %s",
++            name.c_str(), similar.empty() ? "(none)" : similar.c_str()));
++}
++
+ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
+     llama_model_inkling2::load_arch_tensors(ml);
+ 
++    if (legacy) {
++        const int64_t n_embd = hparams.n_embd;
++        const int64_t rank   = gate_rank;
++        const int64_t rows   = 2*(int64_t) (core_end - core_start);
++        // blk.N.loop_{attn,k,v,mlp}_{down,gain,forget} are the q, k, v and ffn controls
++        const llm_tensor down[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_LEGACY_ATTN_DOWN,   LLM_TENSOR_LOOP_LEGACY_K_DOWN,   LLM_TENSOR_LOOP_LEGACY_V_DOWN,   LLM_TENSOR_LOOP_LEGACY_MLP_DOWN   };
++        const llm_tensor gain[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_LEGACY_ATTN_GAIN,   LLM_TENSOR_LOOP_LEGACY_K_GAIN,   LLM_TENSOR_LOOP_LEGACY_V_GAIN,   LLM_TENSOR_LOOP_LEGACY_MLP_GAIN   };
++        const llm_tensor forget[LOOP_CTRL_COUNT] = { LLM_TENSOR_LOOP_LEGACY_ATTN_FORGET, LLM_TENSOR_LOOP_LEGACY_K_FORGET, LLM_TENSOR_LOOP_LEGACY_V_FORGET, LLM_TENSOR_LOOP_LEGACY_MLP_FORGET };
++
++        require_tensor(ml, tn(LLM_TENSOR_LOOP_RES_QUERY,    "weight"));
++        require_tensor(ml, tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"));
++        legacy_res_query    = create_tensor(tn(LLM_TENSOR_LOOP_RES_QUERY,    "weight"), {n_embd, rows}, 0);
++        legacy_kv_res_query = create_tensor(tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"), {n_embd, rows}, 0);
++
++        loop_layers.resize(core_end - core_start);
++        for (uint32_t il = core_start; il < core_end; ++il) {
++            auto & l = loop_layers[il - core_start];
++            for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
++                require_tensor(ml, tn(down[c], "weight", il));
++                l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
++                l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
++                l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
++            }
++        }
++        return;
++    }
++
+     const int64_t n_embd = hparams.n_embd;
+     const int64_t rank   = gate_rank;
+     const llm_tensor down[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_Q_CTRL_DOWN,   LLM_TENSOR_LOOP_K_CTRL_DOWN,   LLM_TENSOR_LOOP_V_CTRL_DOWN,   LLM_TENSOR_LOOP_FFN_CTRL_DOWN   };
+@@ -62,6 +135,22 @@
+     }
+ }
+ 
++ggml_tensor * llama_model_inkling2_loop::msg_query_for(ggml_context * ctx, int ip) const {
++    const auto & l = loop_layers[ip - core_start];
++    if (!legacy) {
++        return l.msg_query;
++    }
++    // the converter of the stored layout builds layer core_start + i's [q, k, v, ffn] queries from these rows
++    const int i = ip - core_start;
++    auto row = [&](ggml_tensor * t, int r) {
++        ggml_tensor * v = ggml_view_2d(ctx, t, t->ne[0], 1, t->nb[1], (size_t) r*t->nb[1]);
++        return v->type == GGML_TYPE_F32 ? v : ggml_cast(ctx, v, GGML_TYPE_F32);
++    };
++    ggml_tensor * q = ggml_concat(ctx, row(legacy_res_query, 2*i), row(legacy_kv_res_query, 2*i), 1);
++    q = ggml_concat(ctx, q, row(legacy_kv_res_query, 2*i + 1), 1);
++    return ggml_concat(ctx, q, row(legacy_res_query, 2*i + 1), 1);
++}
++
+ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
+     // share the physical weights, each cache slot keeps its own KV and conv state
+     for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
+@@ -110,7 +199,7 @@
+                 continue;
+             }
+             const auto & loop = m.loop_layers[ip - start];
+-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
++            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, m.msg_query_for(ctx0, ip)), &loop);
+         }
+     }
+ 
+diff -ruN a/src/models/models.h b/src/models/models.h
+--- a/src/models/models.h	2026-12-02 19:56:33.686632376 +0000
++++ b/src/models/models.h	2026-12-02 19:56:34.564756603 +0000
+@@ -2510,7 +2510,7 @@
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
+     // the layers stored in the file
+-    virtual int n_layer_phys() const { return hparams.n_layer(); }
++    int n_layer_phys() const override { return hparams.n_layer(); }
+ 
+     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
+     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
+@@ -2567,7 +2567,18 @@
+     void post_arch_tensors(llama_model_loader & ml) override;
+ 
+     int n_layer_phys() const override { return n_phys; }
+-    int layer_phys(int il) const;
++    int layer_phys(int il) const override;
++
++    // The earlier Unsloth layout (general.architecture = inkling2 with inkling2.loop.core_start/core_end, inkling2.num_loops,
++    // inkling2.loop.gate_rank): per-visit metadata over block_count = visits, the controls named blk.N.loop_{attn,k,v,mlp}_*,
++    // and the message queries of every core layer in two global tensors. It runs the same graph; the metadata is folded
++    // to the stored layers and each layer's query is assembled from the global ones (see msg_query_for()).
++    bool legacy = false;
++    ggml_tensor * legacy_res_query    = nullptr; // [n_embd, 2*(core_end - core_start)]
++    ggml_tensor * legacy_kv_res_query = nullptr; // [n_embd, 2*(core_end - core_start)]
++
++    // the q, k, v and ffn message queries [n_embd, LOOP_CTRL_COUNT] of stored core layer ip
++    ggml_tensor * msg_query_for(ggml_context * ctx, int ip) const;
+ 
+     int      n_phys     = 0;
+     uint32_t core_start = 0;
+diff -ruN a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp	2026-12-04 01:00:20.242469808 +0000
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp	2026-12-04 01:00:20.242574499 +0000
+@@ -680,6 +680,12 @@
+     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
+         return (void *)ggml_backend_cpu_set_use_ref;
+     }
++    // BigMoeOnEdge expert-ready hook (patches/0007): the engine asks the CPU backend's registry for it, so it
++    // is reachable without linking the symbol. Without this entry the lookup answers null and I/O-compute
++    // overlap silently stays off.
++    if (strcmp(name, "ggml_cpu_set_expert_ready_hook") == 0) {
++        return (void *)ggml_cpu_set_expert_ready_hook;
++    }
+ 
+     // threadpool - TODO:  move to ggml-base
+     if (strcmp(name, "ggml_threadpool_new") == 0) {

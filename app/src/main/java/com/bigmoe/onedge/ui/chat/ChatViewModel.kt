@@ -193,6 +193,15 @@ class ChatViewModel(
     private var composerSaveJob: Job? = null
     private var composerLoadJob: Job? = null
     private var composerSwitchJob: Job? = null
+
+    /**
+     * Whose unsent text the input box holds: the open chat's id, or [ChatDraftState.NEW_CHAT_KEY]. Set the moment a chat is
+     * opened. It used to be read from currentSession, which only changes when the database answers, a moment AFTER the
+     * switch: the new chat's draft was then not loaded (its key did not match yet) and the old chat's text stayed in the box,
+     * and was saved under the new chat when the session arrived. That was the "my unsent text follows me" bug.
+     */
+    @Volatile
+    private var activeComposerKey: String = ChatDraftState.NEW_CHAT_KEY
     private val queueLock = Any()
     private val queuedInputs = java.util.ArrayDeque<QueuedChatInput>()
     private var queuePumpJob: Job? = null
@@ -253,6 +262,7 @@ class ChatViewModel(
             flushComposerNow()
             sessionJobs.forEach { it.cancel() }
             sessionJobs = emptyList()
+            activeComposerKey = ChatDraftState.NEW_CHAT_KEY
             _uiState.update {
                 it.copy(
                     currentSession = null, messages = emptyList(), liveText = "", liveReasoning = "",
@@ -268,9 +278,12 @@ class ChatViewModel(
     private fun observeSession(sessionId: String) {
         // Cancel the previous collectors first: otherwise every visit to History leaks two more.
         sessionJobs.forEach { it.cancel() }
+        activeComposerKey = sessionId
         _uiState.update {
-            // The live reply belongs to the chat it was streaming in: never carry it into the chat being opened.
+            // The live reply belongs to the chat it was streaming in: never carry it into the chat being opened. Neither
+            // does the unsent text of the chat being left: the new chat's own draft is loaded right after.
             it.copy(
+                inputDraft = "",
                 messages = emptyList(), notice = null, selectedArtifact = null, pendingAttachments = emptyList(),
                 attachments = emptyList(), artifacts = emptyList(), liveText = "", liveReasoning = "", liveStatus = null
             )
@@ -310,6 +323,14 @@ class ChatViewModel(
         sessionJobs = listOf(sessionFlow, messagesFlow, artifactsFlow, attachmentsFlow)
     }
 
+    /** Saves a chat's messages, and lets the model rename the chat through the hidden set_chat_title tool. */
+    private fun sinkFor(sessionId: String): MessageSink = object : MessageSink {
+        override suspend fun save(message: NewMessage): String = repository.addMessage(sessionId, message)
+        override suspend fun renameSession(title: String) {
+            repository.updateSessionTitle(sessionId, title)
+        }
+    }
+
     fun sendMessage(promptText: String) = submitMessage(promptText, null)
 
     /**
@@ -339,7 +360,7 @@ class ChatViewModel(
         if (state.engineState is EngineState.Loading) {
             val queued = QueuedChatInput(text, pending.toList(), state.chooseFromOptions, state.choiceOptions)
             val count = synchronized(queueLock) { queuedInputs.addFirstIfFromWorker(queued, completion != null); queuedInputs.size }
-            val composerKey = state.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY
+            val composerKey = activeComposerKey
             _uiState.update {
                 it.copy(
                     inputDraft = "", pendingAttachments = emptyList(),
@@ -369,7 +390,7 @@ class ChatViewModel(
 
         val settings = state.settings
         val userText = text.ifEmpty { tr("Please look at the attached {0}.", if (pending.any { it.kind != AttachmentKind.FILE }) "media" else "file(s)") }
-        val composerKey = state.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY
+        val composerKey = activeComposerKey
         _uiState.update {
             it.copy(isGenerating = true, isPreparingMessage = true, preparingSessionId = it.currentSession?.id, liveText = "", liveReasoning = "", liveStatus = null, notice = null)
         }
@@ -412,7 +433,7 @@ class ChatViewModel(
                     }
                     if (contextText.isNotBlank()) repository.addMessage(sessionId, NewMessage(MessageRole.CONTEXT, contextText))
                 }
-                val sink = MessageSink { repository.addMessage(sessionId, it) }
+                val sink = sinkFor(sessionId)
                 // start() sets the engine state synchronously before launching its worker. Keep the preparing
                 // flag until that state is active so the composer cannot accidentally enable a second send.
                 val started = generationManager.start(
@@ -515,7 +536,7 @@ class ChatViewModel(
             completion?.complete(Unit)
             return
         }
-        val composerKey = _uiState.value.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY
+        val composerKey = activeComposerKey
         _uiState.update { it.copy(isGenerating = true, isPreparingMessage = true, preparingSessionId = it.currentSession?.id, liveText = "", liveReasoning = "", liveStatus = tr("Choosing…"), notice = null) }
         viewModelScope.launch {
             try {
@@ -613,9 +634,10 @@ class ChatViewModel(
         composerSaveJob?.cancel()
         composerSaveJob = null
         val s = _uiState.value
+        val key = activeComposerKey
         viewModelScope.launch {
-            composerStore.saveDraft(s.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY, s.inputDraft)
-            composerStore.savePending(s.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY, s.pendingAttachments)
+            composerStore.saveDraft(key, s.inputDraft)
+            composerStore.savePending(key, s.pendingAttachments)
         }
     }
 
@@ -623,7 +645,7 @@ class ChatViewModel(
         composerSaveJob?.cancel()
         composerSaveJob = null
         val s = _uiState.value
-        val key = s.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY
+        val key = activeComposerKey
         composerStore.saveDraft(key, s.inputDraft)
         composerStore.savePending(key, s.pendingAttachments)
     }
@@ -636,14 +658,13 @@ class ChatViewModel(
         _uiState.update { it.copy(choiceOptions = text) }
     }
 
-    private fun currentComposerKey(): String =
-        _uiState.value.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY
+    private fun currentComposerKey(): String = activeComposerKey
 
     private fun flushComposer() {
         composerSaveJob?.cancel()
         composerSaveJob = null
         val s = _uiState.value
-        val key = s.currentSession?.id ?: ChatDraftState.NEW_CHAT_KEY
+        val key = activeComposerKey
         viewModelScope.launch {
             composerStore.saveDraft(key, s.inputDraft)
             composerStore.savePending(key, s.pendingAttachments)
@@ -659,7 +680,7 @@ class ChatViewModel(
         val storedPending = composerStore.getPending(key)
         val pending = storedPending.filter { runCatching { workspace.exists(it.path) }.getOrDefault(false) }
         val draft = composerStore.getDraft(key)
-        if (currentComposerKey() == key) {
+        if (activeComposerKey == key) {
             _uiState.update { it.copy(inputDraft = draft, pendingAttachments = pending) }
             if (pending.size != storedPending.size) composerStore.savePending(key, pending)
         }
@@ -697,6 +718,11 @@ class ChatViewModel(
     fun toggleToolExternal() {
         val v = !_uiState.value.settings.toolsExternalEnabled
         viewModelScope.launch { settingsDataStore.updateToolsExternalEnabled(v) }
+    }
+
+    fun toggleToolRouting() {
+        val v = !_uiState.value.settings.toolRoutingEnabled
+        viewModelScope.launch { settingsDataStore.updateToolRoutingEnabled(v) }
     }
 
     fun toggleNativeUi() {
@@ -887,7 +913,7 @@ class ChatViewModel(
                 if (prepared.contextText.isNotBlank()) {
                     repository.addMessage(session.id, NewMessage(MessageRole.CONTEXT, prepared.contextText))
                 }
-                val sink = MessageSink { repository.addMessage(session.id, it) }
+                val sink = sinkFor(session.id)
                 started = generationManager.start(
                     session,
                     AgentRequest(session.id, plan.history, clean, settings, prepared.contextText, prepared.images),
@@ -923,6 +949,11 @@ class ChatViewModel(
     }
 
     /** The effort chooser in the input bar; feeds GenerationRequest.reasoningEffort of the next message. */
+    /** The thinking-length chooser for models that cannot take an effort (a cap on the reasoning, see ReasoningEffort). */
+    fun setThinkingLevel(level: String) {
+        viewModelScope.launch { settingsDataStore.updateThinkingLevel(level) }
+    }
+
     fun setReasoningEffort(level: String) {
         viewModelScope.launch { settingsDataStore.updateReasoningEffort(level) }
     }

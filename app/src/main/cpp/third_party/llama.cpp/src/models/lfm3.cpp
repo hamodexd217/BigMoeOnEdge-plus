@@ -1,8 +1,5 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
-#include "../llama-memory-recurrent.h"
-
-#include <algorithm>
 
 void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
@@ -21,6 +18,11 @@ void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
 
     ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa);
+
+    // d1: full attention layers read the prompt both ways, sliding window layers stay causal
+    if (!hparams.causal_attn) {
+        hparams.non_causal_type = LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY;
+    }
 
     switch (hparams.n_ff()) {
         case 7680: type = LLM_TYPE_1_7B; break;
@@ -87,24 +89,22 @@ void llama_model_lfm3::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    if (!hparams.causal_attn) {
+        return std::make_unique<graph<true>>(params);
+    }
+    return std::make_unique<graph<false>>(params);
 }
 
-llama_model_lfm3::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_graph_context(params) {
-    auto build_attn_block = [&model, this](ggml_tensor *                  cur_in,
-                                           ggml_tensor *                  inp_pos,
-                                           llm_graph_input_attn_kv_iswa * inp_attn,
-                                           int                            il) -> ggml_tensor * {
+template <bool decision>
+llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
+    llm_build_lfm_base(params) {
+    auto build_attn_block = [this](ggml_tensor * cur_in,
+                                   ggml_tensor * inp_pos,
+                                   auto *        inp_attn,
+                                   int           il) -> ggml_tensor * {
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         const int64_t n_head_il   = hparams.n_head(il);
         const int64_t n_head_kv   = hparams.n_head_kv(il);
-
-        const int     n_rot_l      = hparams.n_rot(il);
-        const float   freq_base_l  = model.get_rope_freq_base (cparams, il);
-        const float   freq_scale_l = model.get_rope_freq_scale(cparams, il);
-
-        ggml_tensor * rope_factors = hparams.is_swa(il) ? nullptr : model.layers[il].rope_freqs;
 
         auto [q, k, v] = build_qkv(model.layers[il], cur_in, n_embd_head, n_head_il, n_head_kv, il);
 
@@ -113,17 +113,15 @@ llama_model_lfm3::graph::graph(const llama_model & model, const llm_graph_params
         k = build_norm(k, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
         cb(k, "model.layers.{}.self_attn.k_layernorm", il);
 
-        q = ggml_rope_ext(ctx0, q, inp_pos, rope_factors, n_rot_l, rope_type, n_ctx_orig,
-                          freq_base_l, freq_scale_l, ext_factor, attn_factor, beta_fast, beta_slow);
-        k = ggml_rope_ext(ctx0, k, inp_pos, rope_factors, n_rot_l, rope_type, n_ctx_orig,
-                          freq_base_l, freq_scale_l, ext_factor, attn_factor, beta_fast, beta_slow);
+        q = build_rope(q, inp_pos, il);
+        k = build_rope(k, inp_pos, il);
 
         ggml_tensor * attn_out = build_attn(inp_attn,
                 NULL, NULL, NULL,
                 q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
         cb(attn_out, "attn_out", il);
 
-        ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, cur_in);
+        ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, cur_in, model.layers[il].wqkv_gate_s);
         gate = ggml_sigmoid(ctx0, gate);
         cb(gate, "model.layers.{}.self_attn.gate", il);
 
@@ -138,94 +136,14 @@ llama_model_lfm3::graph::graph(const llama_model & model, const llm_graph_params
         return out;
     };
 
-    // Same short-convolution block as lfm2.cpp (this tree has no shared llm_build_lfm_base yet), kept local so the
-    // working LFM2 / LFM2-MoE graphs are not touched.
-    auto build_shortconv_block = [&model, this](ggml_tensor *        cur,
-                                                llm_graph_input_rs * inp_recr,
-                                                int                  il) -> ggml_tensor * {
-        const auto * mctx_cur = static_cast<const llama_memory_hybrid_iswa_context *>(mctx)->get_recr();
-        const uint32_t kv_head      = mctx_cur->get_head();
-        const int64_t  n_seq_tokens = ubatch.n_seq_tokens;
-        const int64_t  n_seqs       = ubatch.n_seqs;
-        GGML_ASSERT(n_seqs != 0);
-        GGML_ASSERT(ubatch.equal_seqs());
-        GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
-
-        GGML_ASSERT(hparams.n_shortconv_l_cache > 1);
-        const uint32_t d_conv = hparams.n_shortconv_l_cache - 1;
-
-        // {n_embd, n_tokens} => {n_embd, n_seq_tokens, n_seqs}
-        cur = ggml_reshape_3d(ctx0, cur, cur->ne[0], n_seq_tokens, n_seqs);
-
-        auto * bcx = build_lora_mm(model.layers[il].shortconv.in_proj, cur);
-        cb(bcx, "model.layers.{}.conv.in_proj", il);
-
-        constexpr auto n_chunks = 3;
-        GGML_ASSERT(bcx->ne[0] % n_chunks == 0);
-        const auto chunk_size = bcx->ne[0] / n_chunks;
-        auto *     b          = ggml_view_3d(ctx0, bcx, chunk_size, bcx->ne[1], bcx->ne[2], bcx->nb[1], bcx->nb[2],
-                                             0 * chunk_size * ggml_element_size(bcx));
-        auto *     c          = ggml_view_3d(ctx0, bcx, chunk_size, bcx->ne[1], bcx->ne[2], bcx->nb[1], bcx->nb[2],
-                                             1 * chunk_size * ggml_element_size(bcx));
-        auto *     x          = ggml_view_3d(ctx0, bcx, chunk_size, bcx->ne[1], bcx->ne[2], bcx->nb[1], bcx->nb[2],
-                                             2 * chunk_size * ggml_element_size(bcx));
-
-        auto * bx = ggml_transpose(ctx0, ggml_mul(ctx0, b, x));
-
-        // read conv state
-        auto * conv_state = mctx_cur->get_r_l(il);
-        auto * conv_rs    = build_rs(inp_recr, conv_state, hparams.n_embd_r(), n_seqs);
-        auto * conv       = ggml_reshape_3d(ctx0, conv_rs, d_conv, hparams.n_embd, n_seqs);
-
-        // LFM3 is always causal: prepend the state
-        bx = ggml_concat(ctx0, conv, bx, 0);
-        GGML_ASSERT(bx->ne[0] > conv->ne[0]);
-
-        // write conv states: slot 0 = the final state, slot s = the state s tokens back (partial rollback)
-        const int64_t K         = cparams.n_rs_seq > 0 ? (int64_t) cparams.n_rs_seq + 1 : 1;
-        const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
-        const auto    mem_size  = mctx_cur->get_size();
-        const size_t  row_size  = ggml_row_size(conv_state->type, (int64_t) d_conv * n_embd);
-
-        for (int64_t slot = 0; slot < n_written; ++slot) {
-            auto * conv_snap = ggml_view_3d(ctx0, bx, d_conv, bx->ne[1], bx->ne[2], bx->nb[1], bx->nb[2],
-                                            (bx->ne[0] - d_conv - slot) * ggml_element_size(bx));
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_snap,
-                                                   ggml_view_2d(ctx0, conv_state, (int64_t) d_conv * n_embd, n_seqs,
-                                                                conv_state->nb[1],
-                                                                ((size_t) slot * mem_size + kv_head) * row_size)));
-        }
-
-        auto * conv_kernel = model.layers[il].shortconv.conv;
-        auto * conv_out    = ggml_ssm_conv(ctx0, bx, conv_kernel);
-        cb(conv_out, "model.layers.{}.conv.conv", il);
-
-        auto * y = ggml_mul(ctx0, c, conv_out);
-        y        = build_lora_mm(model.layers[il].shortconv.out_proj, y);
-        cb(y, "model.layers.{}.conv.out_proj", il);
-        // {n_embd, n_seq_tokens, n_seqs} => {n_embd, n_tokens}
-        y = ggml_reshape_2d(ctx0, y, y->ne[0], n_seq_tokens * n_seqs);
-
-        return y;
-    };
-
-    auto build_dense_feed_forward = [&model, this](ggml_tensor * cur, int il) -> ggml_tensor * {
-        GGML_ASSERT(!model.layers[il].ffn_up_b);
-        GGML_ASSERT(!model.layers[il].ffn_gate_b);
-        GGML_ASSERT(!model.layers[il].ffn_down_b);
-        return build_ffn(cur,
-            model.layers[il].ffn_up,   NULL, NULL,
-            model.layers[il].ffn_gate, NULL, NULL,
-            model.layers[il].ffn_down, NULL, NULL,
-            NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-    };
-
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
     cb(cur, "model.embed_tokens", -1);
 
     ggml_build_forward_expand(gf, cur);
 
-    auto * inp_hybrid = build_inp_mem_hybrid_iswa();
+    // decision: no memory, the whole prompt is read in one batch
+    auto * inp_hybrid = decision ? nullptr : build_inp_mem_hybrid_iswa();
+    auto * inp_attn   = decision ? build_attn_inp_no_cache() : nullptr;
 
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
@@ -239,7 +157,14 @@ llama_model_lfm3::graph::graph(const llama_model & model, const llm_graph_params
         cb(cur, "model.layers.{}.operator_norm", il);
 
         if (hparams.is_recr(il)) {
-            cur = build_shortconv_block(cur, inp_hybrid->get_recr(), il);
+            if constexpr (decision) {
+                cur = build_lfm_shortconv(cur, il);
+            } else {
+                const auto * mctx_recr = static_cast<const llama_memory_hybrid_iswa_context *>(mctx)->get_recr();
+                cur = build_lfm_shortconv(mctx_recr, inp_hybrid->get_recr(), cur, il);
+            }
+        } else if constexpr (decision) {
+            cur = build_attn_block(cur, inp_pos, inp_attn, il);
         } else {
             cur = build_attn_block(cur, inp_pos, inp_hybrid->get_attn(), il);
         }
@@ -254,19 +179,19 @@ llama_model_lfm3::graph::graph(const llama_model & model, const llm_graph_params
             prev_cur = ggml_get_rows(ctx0, prev_cur, inp_out_ids);
         }
 
-        cur = ggml_add(ctx0, prev_cur, cur);
+        cur = ggml_add(ctx0, cur, prev_cur);
 
         auto * ffn_norm_out = build_norm(cur, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(ffn_norm_out, "model.layers.{}.ffn_norm", il);
 
-        ggml_tensor * ffn_out = build_dense_feed_forward(ffn_norm_out, il);
+        ggml_tensor * ffn_out = build_lfm_dense_ffn(ffn_norm_out, il);
 
         if (model.layers[il].ffn_post_norm) {
             ffn_out = build_norm(ffn_out, model.layers[il].ffn_post_norm, NULL, LLM_NORM_RMS, il);
             cb(ffn_out, "model.layers.{}.post_ffn_norm", il);
         }
 
-        cur = ggml_add(ctx0, cur, ffn_out);
+        cur = ggml_add(ctx0, ffn_out, cur);
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
@@ -276,12 +201,11 @@ llama_model_lfm3::graph::graph(const llama_model & model, const llm_graph_params
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (!cparams.embeddings) {
-        cur = build_lora_mm(model.output, cur, model.output_s);
-        cb(cur, "result_output", -1);
+    cur = build_lora_mm(model.output, cur, model.output_s);
+    cb(cur, "result_output", -1);
 
-        res->t_logits = cur;
-    }
-
-    ggml_build_forward_expand(gf, cur);
+    res->t_logits = cur;
 }
+
+template struct llama_model_lfm3::graph<false>;
+template struct llama_model_lfm3::graph<true>;

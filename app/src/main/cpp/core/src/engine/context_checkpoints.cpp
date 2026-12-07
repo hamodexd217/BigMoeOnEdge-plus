@@ -14,7 +14,7 @@ constexpr llama_state_seq_flags k_partial = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
 // Put a checkpoint's bytes back into a context. The vendored common_prompt_checkpoint::load_* aborts the
 // process on a size mismatch and reports nothing otherwise; a refused restore must instead fall back to
 // a full re-prefill, so the same llama.cpp call is made here and its result checked.
-bool load_state(llama_context * ctx, const std::vector<uint8_t> & data) {
+bool load_state(llama_context * ctx, const common_state_data & data) {
     if (!ctx || data.empty()) return true; // nothing to put back is not a failure
     return llama_state_seq_set_data_ext(ctx, data.data(), data.size(), k_seq, k_partial) == data.size();
 }

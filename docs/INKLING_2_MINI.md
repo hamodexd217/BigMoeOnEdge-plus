@@ -120,6 +120,15 @@ route to, so on a streamed model that is bound by flash reads it may not be fast
 streamed speed first. What this build does contain for it: the Inkling graphs publish the layer inputs by layer VISIT
 (`t_layer_inp`, the drafter's `target_layers` [5, 23, 41, 48]).
 
+## 1e. llama.cpp upgrade (experimental)
+
+Sections 1 and 1b to 1d describe the hand port into the older snapshot, which is what the plain 0.7.1 build contains. The
+experimental snapshot replaces that tree with upstream `9f57b445`: Inkling 2, the chat parser, the vision tower and the
+DSpark drafter code are then upstream's own, and this app only adds the expert-ready hook, the stored-layer mapping API and
+the Unsloth-layout loader (`patches/0007-llama-cpp-upgrade-9f57b445-additions.patch`). The hand-written pieces of section 1
+(attention mask adaptation, `build_conv_state_store`, the contiguity and F32 workarounds) no longer exist in that snapshot.
+It is unverified beyond syntax checks, and DSpark is not wired into the app yet (docs/NEXT_STEPS.md).
+
 ## 2. Streaming engine and the three loop passes
 
 - The streaming engine finds layers from tensor names (`blk.<il>`) and graph-node names (`<node>-<il>`). Inkling's loop graph names nodes after the cache SLOT (0..47) while expert weights keep the stored layer's name (0..23). Left alone, slots 24..47 would look like layers without experts and streamed experts would not be made resident for them.

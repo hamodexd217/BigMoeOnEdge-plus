@@ -383,6 +383,7 @@ enum class DraftSource {
     none,  // no speculation: one token per decode
     mtp,   // the model's own trained multi-token-prediction head (needs the nextn block)
     ngram, // prompt-lookup over prompt + generated tokens (needs nothing from the model)
+    dspark, // a DSpark block drafter (arch "dflash", e.g. the Inkling 2 Mini drafter) reading the target's layer inputs
 };
 
 // Self-speculative decoding: draft draft_max continuation tokens, then verify all of them in ONE
@@ -406,6 +407,7 @@ enum class DraftSource {
 struct SpecConfig {
     DraftSource source = DraftSource::none;
 
+    // DSpark: the drafter GGUF (REQUIRED for DraftSource::dspark; the target file has no drafter inside). Reuses this field.
     // MTP only. A GGUF holding the model's trained MTP head on its own, for a model file that ships
     // without it: llama.cpp's converter writes one (convert_hf_to_gguf.py --mtp). Empty uses the head
     // inside the model file. The head is opened as a model of its own and drafts in a context that
@@ -456,6 +458,27 @@ struct SpecConfig {
     // making every step scan its full length for no additional selectivity.
     int ngram_max_match = 12;
 
+    // DSpark "off when slower" guard (Session::generate, docs/dspark.md). Per request: the first steps draft nothing (a plain
+    // decode that still feeds the drafter), then dspark_probe_spec_steps speculative steps; speculation stays on only
+    // when its wall time per confirmed token is below dspark_min_gain times the plain decode time per token.
+    // dspark_max_strikes requests in a row that lose switch it off until the model is loaded again.
+    static constexpr int dspark_probe_plain_steps = 6;
+    static constexpr int dspark_probe_spec_steps = 8;
+    static constexpr double dspark_min_gain = 0.97;
+    static constexpr int dspark_max_strikes = 2;
+
+    // Whether speculation beat the plain decode in the DSpark probe: both are wall seconds per confirmed token. False when
+    // either figure is missing (no plain step measured, nothing confirmed) so an unmeasured probe never keeps it on.
+    static bool dspark_wins(double plain_s_per_token, double spec_s_per_token) {
+        return plain_s_per_token > 0.0 && spec_s_per_token > 0.0 && spec_s_per_token < plain_s_per_token * dspark_min_gain;
+    }
+
+    // A DSpark drafter names the target's LAYER INPUTS it reads: id 0..n_slots, where id n_slots is the output of the last layer
+    // (upstream sizes its table n_layer() + 1). n_slots is llama_model_n_layer(), the length of the unrolled stack; for a looped model
+    // (Inkling 2 Mini: 24 stored layers, 48 slots) it is NOT the stored-layer count the engine plans with. Checking against the stored
+    // count wrongly rejected the real drafter (layer 41) on the tablet.
+    static bool dspark_layer_id_ok(int id, int n_slots) { return id >= 0 && id <= n_slots; }
+
     static constexpr int draft_max_limit = 8;
     static constexpr int ngram_match_limit = 64;
     static constexpr float draft_p_min_max = 1.0f; // a probability: only drafts the head is sure of
@@ -463,6 +486,7 @@ struct SpecConfig {
     bool enabled() const { return source != DraftSource::none; }
     bool is_mtp() const { return source == DraftSource::mtp; }
     bool is_ngram() const { return source == DraftSource::ngram; }
+    bool is_dspark() const { return source == DraftSource::dspark; }
 };
 
 // Prefill on an accelerator, decode on the CPU. Off unless `device` names a ggml device.

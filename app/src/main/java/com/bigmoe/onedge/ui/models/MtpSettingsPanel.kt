@@ -22,6 +22,8 @@ internal fun MtpSettingsPanel(settings: EngineSettings, viewModel: ModelViewMode
                 tr("Uses the attached MTP-only sidecar while keeping expert streaming enabled for the main MoE model. The draft weights use mmap and add to memory use. This option only works when Guess ahead is set to MTP under Settings → Engine performance."),
                 settings.separateMtpDraftEnabled
             ) { viewModel.updateSeparateMtpDraftEnabled(it) }
+        } else if (settings.spec == SpecSource.DSPARK) {
+            Hint(tr("DSpark drafts with the drafter GGUF attached below; it is always a separate file. Without one, guess-ahead is turned off for the load. The engine stops drafting by itself when it is not faster than plain decoding."))
         } else {
             Text(
                 tr("To tune MTP or n-gram draft behavior, open Settings → Engine performance → Advanced / experimental settings → Speculation and routing."),

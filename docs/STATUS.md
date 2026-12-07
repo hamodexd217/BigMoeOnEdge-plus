@@ -2,6 +2,42 @@
 
 Date: 2026-11-24
 
+# Experimental snapshot: 0.7.1 + llama.cpp upgrade + tool routing + update check + DSpark
+
+Date: 2026-12-04. Built on the 0.7.1 source (`versionCode` 21, `versionName` 0.7.1; the version number was not changed). **Not a
+release. Nothing here was built with the NDK or Gradle, linked, installed or run on a device. No Kotlin was compiled and no
+Kotlin test was run** (no Kotlin compiler, Gradle or network in the sandbox). The upstream llama.cpp snapshot ZIP was not
+available in this session; the vendored copy inside this ZIP was used as it is.
+
+| Check | Result |
+|---|---|
+| 22 llama-dependent core sources compiled to objects with host `g++ -std=c++17 -c` (vendored headers) | 0 errors |
+| Undefined `llama_*`, `ggml_*`, `gguf_*`, `mtmd_*` symbols of those objects looked up by grep in the vendored sources | every one has a definition. This is **not a linker run**; `common_*` symbols were not checked; `native-bridge.cpp` was not compiled (no `jni.h`) |
+| Source files named by the vendored `src`, `common`, `common/parsers`, `mtmd` CMake lists | all exist (regex check); no CMake feature newer than the pinned 3.22.1 found by grep; CMake itself was **not run** (not installed) |
+| `session.cpp`, `chat_parse.cpp`, `ggml-cpu.cpp` after the edits | compile / syntax-check clean on the host |
+| Host C++ tests, built with g++ directly (no CMake) and **run**: `expert_layout`, `tensor_names`, `ngram`, `cache_brake`, `stall_union`, `file_reader`, `mapping_release`, `csv_memory`, `csv_summary`, new `dspark_guard` (18 checks) | all pass |
+| Patch 0007 with its new `ggml-cpu.cpp` hunk | the new hunk applies (dry run) to the reconstructed original file |
+| `python3 scripts/kt_lint.py` | 43 problems, the same 43 as the 0.7.1 stable source (nothing new) |
+| i18n: 15 tables rewritten in the existing format (round trip checked first); 21 new keys present in all 15, placeholders match, every key found in the Kotlin sources by a script that mirrors `LocalizationTablesTest` | passes in that script; the JUnit test itself was **not run** |
+| New Kotlin tests: `ToolRoutingTest` (rewritten), `UpdateCheckerTest`, `DsparkWiringTest`, `CompactionTest` + `AgentCompactionTest` (extended), `AgentThinkingLevelTest`, `ReasoningEffortTest` (extended), `NativeUiVariantsParseTest`, `NativeUiGuideTest`, `ChatListFilterTest` | written, **never compiled or run**; expected results were reasoned by hand. Checked by script instead: every Native UI example is valid JSON of its own type; the Native UI index is 870 characters; the summarizer budget arithmetic (Python port); the i18n tables (all 46 new keys in all 15, no key lost) |
+| Smart tool routing (manage_tools), hidden tools, thinking levels, Native UI v2 and streaming, chat list search/filter, compaction rework, draft fix, Check for updates, DSpark settings/UI | **never compiled or run**; the Compose code was never drawn |
+| DSpark with a real drafter, the speed guard thresholds, the expert-ready hook now being reachable (overlap actually on) | **not run**; see docs/dspark.md "Not verified" |
+| Unverified, unchanged: the llama.cpp upgrade as a whole (NDK build, link, load, every model family), the NPU path, vision, tools with Inkling | not checked |
+
+**Qwen4 (2026-12-05):** patches/0008 backports the Qwen4 changes of upstream llama.cpp 1.1.1 into the vendored tree (tokenizer pre-type `qwen4`,
+PLE conv kernel shape, 35B.A3B type, dense-FFN branch, compact-reasoning parser). Verified: the three files compile on the host, the patch
+dry-run applies. **Not verified: any load, tokenization or generation with a real Qwen4 GGUF.** Details and gaps in docs/QWEN4.md.
+
+**First device observation (user screenshot, 2026-12-04, Inkling 2 Mini UD-Q3_K_XL, arch `inkling2_loop`, context 32000):** the model
+loaded in 21.4 s with expert streaming on and "I/O-compute overlap: active". DSpark failed at load with a layer-bound message; that was a
+bug in this snapshot's drafter validation and is fixed in the follow-up ZIP (host-compiled and unit-tested only; not yet run on the device).
+
+Fixes found by reading source in this pass: the expert-ready hook was not registered in the CPU backend's proc-address table (the
+engine's lookup returned null; the stable build has the same gap); the chat parser's generation prompt was not tokenized.
+Details in CHANGELOG.md.
+
+---
+
 ## Current source snapshot: 0.7.1 (`versionCode` 21): the 0.7.0 engine plus Inkling 2 Mini support and reasoning effort
 
 The 0.7.0 engine (upstream BigMoeOnEdge 0.39.0 streaming/I/O stack) is kept. Inkling 2 Mini support was ported into the
@@ -19,7 +55,8 @@ been compile-checked on a host only: not built with the NDK, not loaded, not run
 | First device run (reported by the user): model loaded, abort in the first decode; cause found in source and fixed (unexpanded logits) | the fix itself is not re-tested on a device |
 | Device reports (from the app's owner): both Inkling 2 Mini GGUF layouts load and generate text after the two fixes | not independently checked; vision, tools, effort levels untested |
 | Reasoning effort control (chat bar, `effort` think-control mode, JNI/session/settings plumbing) | native files syntax-checked, new Kotlin tests not run |
-| **DSpark speculation** | **not implemented**: needs a newer context layer (paired contexts, device state rows) than the vendored llama.cpp has; measured against upstream `9f57b445`, see docs/INKLING_2_MINI.md 1d |
+| **DSpark speculation** | superseded by the experimental section above (wired in the experimental build only); the 0.7.1 stable source does not have it: needs a newer context layer (paired contexts, device state rows) than the vendored llama.cpp has; measured against upstream `9f57b445`, see docs/INKLING_2_MINI.md 1d |
+| **llama.cpp upgrade to upstream `9f57b445`** (experimental, this snapshot only) | core sources and the changed llama.cpp files pass `g++ -fsyntax-only`; **no NDK build, link or run**; behaviour of every other model family on the new engine is unchecked |
 | **Kotlin compile, JUnit tests, Gradle build** | **not run** (no Kotlin compiler or Gradle available) |
 
 The pre-existing 0.6.5 checks below are kept for history.

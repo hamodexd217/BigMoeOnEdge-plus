@@ -169,4 +169,132 @@ object Compaction {
         }
         return text
     }
+
+    // ------------------------------------------------------------------ fitting the summarizer's input (the 0.7.2 fix)
+    //
+    // Found on the device with a 2,000-token context: the summarizer was handed the old messages as chat HISTORY, and
+    // ContextPlanner.prepare drops the OLDEST whole turns of a history that does not fit its budget. The user's request and
+    // the long answer were dropped, the model saw only the instruction and "summarized" that. The conversation now goes into
+    // the PROMPT, cut to a budget computed here, so nothing downstream can drop it.
+
+    /** Tokens left for the conversation text of a summarizer request, after the system text, the instruction and the answer. */
+    fun transcriptBudget(nCtx: Int, systemTokens: Int, instructionTokens: Int, answerTokens: Int): Int {
+        val byReserve = nCtx - answerTokens - systemTokens - instructionTokens - 64
+        val byCap = nCtx * 7 / 10 - systemTokens - instructionTokens
+        return maxOf(160, minOf(byReserve, byCap))
+    }
+
+    private fun label(turn: ChatTurn): String = if (turn.role == ChatTurn.ASSISTANT) "Assistant" else "User"
+
+    /**
+     * The old [turns] as one text, "User: ... / Assistant: ...", that fits [budgetTokens] by the same conservative estimate
+     * the rest of the app uses. Every message keeps a share of the budget (the short ones whole, the long ones cut in the
+     * middle, so each keeps its beginning and its end); the shares are found by filling from the shortest message up, so a
+     * huge code listing cannot squeeze out the user's request.
+     */
+    fun buildTranscript(turns: List<ChatTurn>, budgetTokens: Int): String {
+        if (turns.isEmpty()) return ""
+        var budgetChars = maxOf(120, (budgetTokens - turns.size * 6)) * 3
+        repeat(10) {
+            val order = turns.indices.sortedBy { turns[it].content.length }
+            val alloc = IntArray(turns.size)
+            var left = turns.size
+            var remaining = budgetChars
+            for (i in order) {
+                val share = remaining / left
+                alloc[i] = minOf(turns[i].content.length, share)
+                remaining -= alloc[i]
+                left--
+            }
+            val text = turns.indices.joinToString("\n\n") { i ->
+                label(turns[i]) + ": " + clip(turns[i].content.trim(), maxOf(alloc[i], 60))
+            }
+            if (ContextPlanner.estimateTokens(text) <= budgetTokens || budgetChars <= 240) return text
+            budgetChars = budgetChars * 8 / 10
+        }
+        return turns.joinToString("\n\n") { label(it) + ": " + clip(it.content.trim(), 60) }
+    }
+
+    /** The whole summarizer prompt: the old messages, then the request (which may carry an [earlier summary][previous]). */
+    fun summaryRequest(transcript: String, previous: String, maxWords: Int): String =
+        "<conversation>\n" + transcript + "\n</conversation>\n\n" + summaryPrompt(previous, maxWords)
+
+    // ------------------------------------------------------------------ rejecting a summary that is not one
+
+    private val INSTRUCTION_PHRASES = listOf(
+        "faithful, compact summar", "summary must include", "must not answer or continue", "for continuation by another assistant",
+        "summarize the conversation above", "output only the summary", "limited to approximately", "leave out greetings and filler",
+        "continued without the original messages", "plain text (short paragraphs"
+    )
+
+    /** True when [text] is the summarizer's own instruction played back (two of its tell-tale phrases). */
+    fun echoesInstruction(text: String): Boolean =
+        INSTRUCTION_PHRASES.count { text.contains(it, ignoreCase = true) } >= 2
+
+    private val WORD = Regex("[\\p{L}\\p{N}_]{5,}")
+
+    private fun distinctiveWords(text: String): Set<String> = WORD.findAll(text.lowercase()).map { it.value }.toSet()
+
+    /**
+     * A summary of [source] (the folded messages' text) must not be an echo of the instruction and, once the source has
+     * enough distinct words to tell, must share at least one of them: a summary of a chat about "gradle builds" that
+     * mentions none of its vocabulary is not about that chat. Deliberately mild: a summary in another language, or of a
+     * chat of three-word messages, is accepted.
+     */
+    fun looksFaithful(summary: String, source: String): Boolean {
+        if (echoesInstruction(summary)) return false
+        val sourceWords = distinctiveWords(source) - distinctiveWords(SUMMARIZER_SYSTEM + " " + summaryPrompt("", 100))
+        if (sourceWords.size < 12) return true
+        return distinctiveWords(summary).any { it in sourceWords }
+    }
+
+    // ------------------------------------------------------------------ the summary the app writes itself
+
+    /** The end of the last assistant message among [turns], at most [maxChars] characters, or "" when the last turn is not one. */
+    fun lastReplyTail(turns: List<ChatTurn>, maxChars: Int): String {
+        val last = turns.lastOrNull() ?: return ""
+        if (last.role != ChatTurn.ASSISTANT) return ""
+        val text = last.content.trim()
+        if (text.isEmpty()) return ""
+        if (text.length <= maxChars) return text
+        var tail = text.takeLast(maxChars)
+        if (tail.isNotEmpty() && Character.isLowSurrogate(tail.first())) tail = tail.drop(1)
+        return "[...]" + tail
+    }
+
+    /** Characters of the last reply kept word for word when every older turn is folded: about 7 % of the context, 300..1200. */
+    fun tailChars(nCtx: Int): Int = (nCtx * 3 / 14).coerceIn(300, 1200)
+
+    /**
+     * Adds the exact end of the last reply to [summary] when no message is kept word for word after the cut. "Continue from
+     * where you stopped" needs those words, and a summary cannot supply them.
+     */
+    fun withLastReplyTail(summary: String, folded: List<ChatTurn>, nCtx: Int): String {
+        val tail = lastReplyTail(folded, tailChars(nCtx))
+        if (tail.isEmpty()) return summary
+        return summary.trim() + "\n\nThe last assistant message before this point ended with (verbatim):\n" + tail
+    }
+
+    /**
+     * A summary the app can write without the model, used when the model's is missing or unusable (it failed, was cut
+     * short or played the instruction back). It names what the user asked and how the last reply ended, which is what a
+     * continuation needs; nothing is invented. Flagged as automatic so the model knows how much to trust it.
+     */
+    fun fallbackSummary(folded: List<ChatTurn>, previous: String, nCtx: Int): String = buildString {
+        append("Automatic notes (the model could not summarize this part):\n")
+        if (previous.isNotBlank()) append(previous.trim()).append('\n')
+        val users = folded.filter { it.role != ChatTurn.ASSISTANT }.map { it.content.trim() }.filter { it.isNotEmpty() }
+        if (users.isNotEmpty()) {
+            append("- The user first asked: ").append(clip(users.first(), 400)).append('\n')
+            users.drop(1).takeLast(3).forEach { append("- Then: ").append(clip(it, 160)).append('\n') }
+        }
+        val tail = lastReplyTail(folded, tailChars(nCtx))
+        if (tail.isNotEmpty()) append("- The last assistant message ended with (verbatim):\n").append(tail)
+    }.trim()
+
+    /** [cleanSummary] plus the faithfulness check against [source]; null when either rejects it. */
+    fun acceptSummary(raw: String, nCtx: Int, source: String): String? {
+        val cleaned = cleanSummary(raw, nCtx) ?: return null
+        return if (looksFaithful(cleaned, source)) cleaned else null
+    }
 }

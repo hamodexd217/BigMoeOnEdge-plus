@@ -64,10 +64,11 @@ if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
 endif()
 
 # ---- llama.cpp (vendored snapshot) -------------------------------------------------------------
-# third_party/llama.cpp is the vendored 965f897 (2026-09-26) tree with qwen4exp and the local expert-ready hook.
-# The upstream 0.33.2 tree refers to a newer Helldez/llama.cpp submodule that was not included in its source ZIP;
-# do not claim this vendored tree has been upgraded to that revision. core/CMakeLists.txt detects the local hook
-# in ggml-cpu.h and defines BMOE_HAVE_EXPERT_READY_HOOK.
+# third_party/llama.cpp is upstream llama.cpp 9f57b4453570c6a5fef01fec8e65a44d783a63e0 (pruned, see patches/README.md)
+# plus patches/0007: the expert-ready hook (declared in ggml-cpu.h, defined in ggml-cpu.c, and registered in the CPU
+# backend's get_proc_address table in ggml-cpu.cpp, which is how the engine finds it), the stored-layer mapping API and the
+# Unsloth-layout Inkling 2 loader. core/CMakeLists.txt detects the hook in ggml-cpu.h and defines BMOE_HAVE_EXPERT_READY_HOOK.
+# EXPERIMENTAL: only syntax-checked, never built with the NDK or run.
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
     message(FATAL_ERROR "third_party/llama.cpp is missing. See README.md (Native build).")
 endif()

@@ -71,16 +71,16 @@ ThinkControl probe_think_control(const common_chat_templates * tmpls) {
     if (tmpls == nullptr) return ThinkControl::Template;
     try {
         const common_chat_params off_p = apply_probe(tmpls, /*enable_thinking=*/false, /*prefill=*/false);
-        const std::string & off = off_p.prompt;
-        const std::string on = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false).prompt;
+        const std::string & off = off_p.prompt.str();
+        const std::string on = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false).prompt.str();
         if (on != off) return ThinkControl::Template;
 
         // A template that ignores enable_thinking may still read a reasoning_effort variable (Inkling's effort levels).
         // Measured, not assumed: the same turn at two efforts must render differently. A template that rejects the
         // value, or has no such variable, falls through to the checks below exactly as before.
         try {
-            const std::string low = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false, "\"none\"").prompt;
-            const std::string high = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false, "\"high\"").prompt;
+            const std::string low = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false, "\"none\"").prompt.str();
+            const std::string high = apply_probe(tmpls, /*enable_thinking=*/true, /*prefill=*/false, "\"high\"").prompt.str();
             if (low != high) return ThinkControl::Effort;
         } catch (const std::exception &) {
         }
@@ -95,7 +95,7 @@ ThinkControl probe_think_control(const common_chat_templates * tmpls) {
         const bool owns_span =
             !off_p.thinking_start_tag.empty() && src.find(off_p.thinking_start_tag) != std::string::npos;
 
-        const std::string prefilled = apply_probe(tmpls, /*enable_thinking=*/false, /*prefill=*/true).prompt;
+        const std::string prefilled = apply_probe(tmpls, /*enable_thinking=*/false, /*prefill=*/true).prompt.str();
 
         // It does, and the flag is inert. Whether the request can still be honoured depends on WHO
         // closes the span. If the prefilled render moves past the closed span into further structure

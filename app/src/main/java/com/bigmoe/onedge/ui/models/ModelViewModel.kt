@@ -229,7 +229,7 @@ class ModelViewModel(
         viewModelScope.launch {
             val base = settingsDataStore.settingsFlow.first()
             val s = autoSaveStore.settingsForModelPath(path, base)
-            val draftPath = if (s.spec == com.bigmoe.onedge.core.SpecSource.MTP && s.separateMtpDraftEnabled)
+            val draftPath = if (s.spec.usesDraftFile(s.separateMtpDraftEnabled))
                 currentDraftPath?.takeIf { File(it).isFile } ?: modelManager.draftForModel(path) else null
             val error = engineController.loadModel(path, s.toLoadConfig(), mmprojPath, draftPath)
             if (error == null) {

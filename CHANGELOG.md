@@ -1,5 +1,82 @@
 # BigMoeOnEdge+ Changelog
 
+## Unreleased — experimental llama.cpp upgrade (not a release)
+
+**Status: compile-checked on a host only. Not built with the NDK, not linked, not run. The Kotlin code (including the new
+features below) was never compiled and its tests never run.** Keep the plain 0.7.1 build as the fallback. What was and was not
+verified is listed in docs/STATUS.md.
+
+- **Vendored llama.cpp replaced** by upstream `9f57b445` (head of PR #32218) instead of the older snapshot with hand-ported
+  Inkling code. Same pruning as before. Everything this app adds on top is `patches/0007-llama-cpp-upgrade-9f57b445-additions.patch`
+  (10 files): the expert-ready hook (now also registered in the CPU backend's proc-address table, see Fixed), `llama_model_n_layer_phys` / `llama_model_layer_phys`, and the loader for Unsloth's
+  earlier looped Inkling 2 layout.
+- **Why:** upstream's DSpark drafter needs a newer context layer (paired contexts, device state rows, the new speculation driver)
+  than the old snapshot had; see docs/INKLING_2_MINI.md 1d. Upstream also carries Inkling 2, its chat parser and vision tower
+  natively, and its CPU `scale` op already accepts padded views, so the local workarounds for those are gone.
+- **Engine core adapted** to the new API (all 80-odd core sources compile against the new headers): the chat parser now gets the
+  generated tokens with the text (`common_chat_input`), `common_chat_parser_params::parser` is the arena itself, the rendered
+  prompt is a `common_chat_prompt` (`.str()`), checkpoints use `common_state_data`, and `common_speculative_process` takes a
+  `common_batch` (the engine keeps filling a `llama_batch` and mirrors it).
+
+### Added
+- **Smart tool routing** (Settings -> Tools -> *Smart tool routing*, also in the chat's tools menu; off by default), **reworked** after the
+  first version did not match the intent: every tool now starts OFF, the system prompt holds a short *summary of each tool group*
+  (unchanging, so the cached prompt is reused) and the model turns tools on and off itself with the hidden `manage_tools` tool (`enable`
+  returns the tool's description and hints; `disable` when it is done; the prompt tells it to enable only what it needs and to turn tools
+  off when finished). The state is **enforced**: a call to a tool that is off is refused without running. It can only turn on tools the
+  user switched on. See docs/tool-routing.md. Tests: `ToolRoutingTest`.
+- **Hidden tool `set_chat_title`**: the model names the chat (at most 6 words), whenever any tool is in play, routing or not. No switch.
+- **Thinking levels, five, for every model** (the menu next to the thinking button): Low / Medium / High / Extra high / Max. For templates
+  that take an effort (Inkling) as before; for all others a cap on the reasoning (256 / 768 / 2,048 / 6,144 tokens / none, default Max =
+  no change), enforced by the app with a second pass that answers from the cut reasoning. See docs/thinking-levels.md. Tests: `ReasoningEffortTest`,
+  `AgentThinkingLevelTest`.
+- **Native UI cards, redesigned** (docs/native-ui.md): the system prompt is now a small index of 19 variants (about 220 tokens instead of about
+  590) and each variant has its own prompt, fetched with the hidden `ui_help` tool; **ten new variants** (table, steps, checklist, quiz,
+  proscons, faq, facts, callouts, ratings, board); **cards are drawn item by item while the model writes them**, each item fading in. Tests:
+  `NativeUiVariantsParseTest`, `NativeUiGuideTest`.
+- **Chat list like the Claude tablet layout**: a *Search chats* field (title and model name, accents and case ignored), a filter menu (sort by
+  newest / oldest / title, range today / 7 days / 30 days), compact one-line rows with the date at the right. Tests: `ChatListFilterTest`.
+- **Check for updates** (Settings → *About & updates*): one request to the latest GitHub release of
+  `hamodexd217/BigMoeOnEdge-plus` per tap, compared with the installed version, with a Download button (the release's APK, or its
+  page). No background polling. **This feature was taken from the project owner's fork of BigMoeOnEdge, "BigMoeOnEdge snap".**
+  See docs/update-check.md. Tests: `UpdateCheckerTest`.
+- **DSpark wired in** (Guess ahead → *Drafter model (DSpark)*; off by default; the drafter GGUF is attached on the Models page):
+  `DraftSource::dspark` / `SpecSource.DSPARK`, drafter loading and context creation like upstream's `common_speculative_init_result`,
+  validation, fallbacks, and a per-request speed guard that stops drafting when it is not faster than plain decoding (two such
+  requests in a row: off until the model is reloaded). See docs/dspark.md. Tests: `core/tests/dspark_guard_test.cpp` (built and run
+  on the host), `DsparkWiringTest` (not run). **Never run with a real drafter.**
+- 46 new strings in this experimental line (21 + 25), translated in all 15 language tables; the old routing description key was removed.
+
+- **Qwen4-35B-A3B (final) support**, backported from upstream llama.cpp 1.1.1 (patches/0008): the `qwen4` tokenizer pre-type (its absence made
+  the load throw "unknown pre-tokenizer type"), the final PLE conv kernel shape, the 35B.A3B type, a dense-FFN branch and the compact-reasoning chat
+  parser. Not run on a device. See docs/QWEN4.md.
+
+### Fixed (found by reading the source during the upgrade review)
+- **Expert-ready hook not reachable:** the engine finds the hook through `ggml_backend_reg_get_proc_address("ggml_cpu_set_expert_ready_hook")`,
+  but the CPU backend's table had no such entry, so the lookup returned null and I/O-compute overlap stayed off. The 0.7.1
+  stable build has the same gap. The entry is added in `ggml-cpu.cpp` (and in patch 0007). **Side effect:** overlap defaults to on,
+  so this path now actually runs; it has never run in this app. If a device run misbehaves, switch *overlap* off first.
+- **Chat parser input:** the engine's parser parameters kept the generation prompt as plain text; upstream tokenizes it so special
+  tokens match by id. `build_parse_params` now takes the vocabulary and tokenizes it (`common_chat_input_tokenize`).
+- **Auto-compaction summarized the instruction, not the chat** (device screenshots, n_ctx 2,000): the old messages were given to the summarizer as history
+  and `ContextPlanner` dropped them all. They are now in the summarizer's *prompt*, cut to a computed budget; echoed or unrelated
+  summaries are rejected; when the model fails the app writes its own notes (the request and the verbatim end of the last reply);
+  compaction also runs **right after a turn that filled the context**, not only when the next message arrives. docs/auto-compaction.md.
+  Tests: `CompactionTest`, `AgentCompactionTest`.
+- **Unsent text followed you to another chat**: the composer key was read from `currentSession`, which only changes when the database answers,
+  a moment after a switch, so the new chat's draft was not loaded and the old text stayed (and was then saved under the new chat). The key
+  is now set at the switch (`activeComposerKey`) and the box is cleared at once. Not unit-tested (view-model).
+- **DSpark rejected the real Inkling 2 Mini drafter on the tablet** ("reads target layer 41, but this model has only 24 layers"). Found
+  from a device screenshot, not by the host checks. Cause: the drafter's layer ids were checked against the engine's stored-layer count
+  (24) instead of the unrolled stack (`llama_model_n_layer()` = 48 slots for the looped model), and the last id (48 = output of the last
+  layer) is valid too. The rule is now `SpecConfig::dspark_layer_id_ok` with a regression test. **What happens after that check on the
+  device is still unknown** (vocabulary check, context creation, drafting).
+- On the same screenshot the model page shows "I/O-compute overlap: active", so the engine now finds the expert-ready hook on the device
+  (it did not before the registry fix above). Nothing is known yet about whether overlap is faster or stable.
+- `config.cpp` refused a draft file for any source but MTP; it now also allows DSpark.
+- The stale comment in the app `CMakeLists.txt` that still described the old 965f897 snapshot.
+- `ModelManager.isDraftName` recognises `dspark` file names, so a drafter is not listed as a model.
+
 ## 0.7.1 — 2026-11-27 (Inkling 2 Mini support, reasoning effort)
 
 Version 0.7.1, `versionCode` 21. Adds Thinking Machines Inkling 2 Mini and a reasoning-effort control on top of 0.7.0.

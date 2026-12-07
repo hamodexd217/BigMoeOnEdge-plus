@@ -47,7 +47,7 @@ endif()
 
 enable_testing()
 foreach(t expert_layout_test tensor_names_test ngram_test cache_brake_test stall_union_test
-          file_reader_test mapping_release_test csv_memory_test csv_summary_test)
+          file_reader_test mapping_release_test csv_memory_test csv_summary_test dspark_guard_test)
     add_executable(${t} ${CORE}/tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE bmoe_core_host)
     add_test(NAME ${t} COMMAND ${t})

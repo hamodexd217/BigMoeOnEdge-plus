@@ -11,7 +11,9 @@ data class ScriptedTurn(
     val error: String = "",
     val stats: GenerationStats = GenerationStats(nGenerated = 5, tokensPerSecond = 2.5, prefillSeconds = 0.5, cacheHitPct = 40.0),
     /** If set, generate() blocks (like the real engine) until stop() is called, after emitting [tokens]. */
-    val blockUntilStopped: Boolean = false
+    val blockUntilStopped: Boolean = false,
+    /** Reasoning deltas, emitted before [tokens] (a thinking model). */
+    val reasoningTokens: List<String> = emptyList()
 )
 
 /** One scripted stateless chat generation (the API path). */
@@ -89,8 +91,13 @@ class FakeEngineBackend(
         val turn = script.removeFirstOrNull() ?: ScriptedTurn(ok = false, error = "script exhausted")
         started.countDown()
         val answer = StringBuilder()
+        val reasoningText = StringBuilder()
         var stopped = false
-        for (t in turn.tokens) {
+        for (t in turn.reasoningTokens) {
+            reasoningText.append(t)
+            if (!callback.onToken(ByteArray(0), t.toByteArray(Charsets.UTF_8))) { stopped = true; break }
+        }
+        if (!stopped) for (t in turn.tokens) {
             answer.append(t)
             if (!callback.onToken(t.toByteArray(Charsets.UTF_8), ByteArray(0))) { stopped = true; break }
         }
@@ -98,7 +105,7 @@ class FakeEngineBackend(
         val cancelled = turn.cancelled || stopped || turn.blockUntilStopped
         callback.onFinished(
             ok = turn.ok, cancelled = cancelled, error = turn.error.toByteArray(),
-            answer = answer.toString().toByteArray(Charsets.UTF_8), reasoning = ByteArray(0),
+            answer = answer.toString().toByteArray(Charsets.UTF_8), reasoning = reasoningText.toString().toByteArray(Charsets.UTF_8),
             nGenerated = turn.stats.nGenerated, nPrompt = turn.stats.nPrompt, nPast = turn.stats.nPast,
             tokensPerSecond = turn.stats.tokensPerSecond, prefillSeconds = turn.stats.prefillSeconds,
             cacheHitPct = turn.stats.cacheHitPct
